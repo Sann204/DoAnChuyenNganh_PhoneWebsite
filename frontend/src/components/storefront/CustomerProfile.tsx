@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { normalizedPhone, shippingHints, validPhone } from "@/components/storefront/CartCheckout";
+import { normalizedPhone, shippingHints, validPhone } from "@/lib/shipping";
 
 export interface CustomerProfileFields {
   fullName: string;

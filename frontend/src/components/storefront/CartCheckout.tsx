@@ -1,6 +1,8 @@
-import type { FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import ProductVisual from "@/components/product/ProductVisual";
 import { money } from "@/components/storefront/Storefront";
+import VoucherPicker from "@/components/storefront/VoucherPicker";
+import { deliveryProvinces, type DeliveryLocation, type ShippingDraft, type ShippingErrors, type ShippingFields } from "@/lib/shipping";
 
 export interface CartItem {
   variantId: number;
@@ -17,28 +19,13 @@ export interface CartItem {
   imageUrl?: string;
 }
 
-export interface ShippingFields {
-  recipient_name: string;
-  phone: string;
-  address: string;
-}
-
 export type PaymentMethod = "COD" | "VIETQR";
-
-export const shippingHints: Record<keyof ShippingFields, string> = {
-  recipient_name: "Nhập tên người nhận từ 2 ký tự.",
-  phone: "Nhập số điện thoại Việt Nam gồm 10 chữ số bắt đầu bằng 0, hoặc +84 và 9 chữ số.",
-  address: "Nhập địa chỉ giao hàng đầy đủ, từ 8 ký tự.",
-};
-
-export const normalizedPhone = (phone: string) => phone.trim().replace(/[ -]/g, "");
-export const validPhone = (phone: string) => /^(0\d{9}|\+84\d{9})$/.test(normalizedPhone(phone));
 
 interface Props {
   cart: CartItem[];
-  shipping: ShippingFields;
-  fieldErrors: Partial<ShippingFields>;
-  signedIn: boolean;
+  shipping: ShippingDraft;
+  fieldErrors: ShippingErrors;
+  token: string | null;
   loading: boolean;
   error: string;
   needsRefresh: boolean;
@@ -46,14 +33,13 @@ interface Props {
   vietqrAvailable: boolean;
   subtotal: number;
   discount: number;
-  promo: string;
   appliedCode: string;
   promoError: string;
   applyingCode: boolean;
   onShipping: (field: keyof ShippingFields, value: string) => void;
+  onLocation: (location: DeliveryLocation | null) => void;
   onMethod: (method: PaymentMethod) => void;
-  onPromo: (value: string) => void;
-  onApply: (event: FormEvent) => void;
+  onApply: (code: string) => Promise<boolean>;
   onRemoveCode: () => void;
   onOpenProduct: (id: number) => void;
   onQuantity: (id: number, delta: number) => void;
@@ -64,7 +50,45 @@ interface Props {
 }
 
 export default function CartCheckout(props: Props) {
-  const { cart, shipping, fieldErrors, signedIn, loading } = props;
+  const { cart, shipping, fieldErrors, token, loading } = props;
+  const signedIn = !!token;
+  const [locating, setLocating] = useState(false);
+  const [locationError, setLocationError] = useState("");
+  const locationRequest = useRef(0);
+  useEffect(() => () => { locationRequest.current += 1; }, []);
+
+  const captureLocation = () => {
+    if (!window.isSecureContext || !navigator.geolocation) {
+      setLocationError("Trình duyệt không hỗ trợ lấy vị trí ở đây. Bạn có thể nhập địa chỉ.");
+      return;
+    }
+    const request = ++locationRequest.current;
+    setLocating(true);
+    setLocationError("");
+    navigator.geolocation.getCurrentPosition(({ coords }) => {
+      if (request !== locationRequest.current) return;
+      props.onLocation({
+        latitude: Number(coords.latitude.toFixed(6)),
+        longitude: Number(coords.longitude.toFixed(6)),
+        accuracy_m: Math.ceil(coords.accuracy),
+      });
+      setLocating(false);
+    }, (error) => {
+      if (request !== locationRequest.current) return;
+      setLocating(false);
+      setLocationError(error.code === 1
+        ? "Trình duyệt chưa được cấp quyền vị trí. Bạn vẫn có thể nhập địa chỉ."
+        : "Chưa lấy được vị trí. Thử lại hoặc tiếp tục với địa chỉ đã nhập.");
+    }, { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 });
+  };
+
+  const fieldState = (field: keyof ShippingFields) => ({
+    "aria-invalid": !!fieldErrors[field],
+    "aria-describedby": fieldErrors[field] ? `checkout-${field}-error` : undefined,
+  });
+  const fieldError = (field: keyof ShippingFields) => fieldErrors[field] &&
+    <span className="checkout-field-error" id={`checkout-${field}-error`}>{fieldErrors[field]}</span>;
+
   return (
     <section className="store-shell checkout-page" aria-labelledby="checkout-title">
       <header className="checkout-heading">
@@ -104,25 +128,62 @@ export default function CartCheckout(props: Props) {
               <form id="checkout-form" className="checkout-stack" onSubmit={props.onCheckout} noValidate>
                 <section className="checkout-card">
                   <h2>Thông tin giao hàng</h2>
-                  <div className="checkout-fields">
+                  <fieldset className="checkout-fields" disabled={loading}>
                     {([
-                      ["recipient_name", "Người nhận", "name", "text"],
-                      ["phone", "Số điện thoại", "tel", "tel"],
-                    ] as const).map(([field, label, autoComplete, type]) => (
-                      <label key={field}>{label}
-                        <input value={shipping[field]} required type={type} autoComplete={autoComplete} aria-invalid={!!fieldErrors[field]}
-                          aria-describedby={fieldErrors[field] ? `checkout-${field}-error` : undefined}
+                      ["recipient_name", "Người nhận", "name", "text", 100, ""],
+                      ["phone", "Số điện thoại", "tel", "tel", 24, ""],
+                      ["email", "Email liên hệ", "email", "email", 150, "Ví dụ ten@gmail.com"],
+                    ] as const).map(([field, label, autoComplete, type, maxLength, placeholder]) => (
+                      <label key={field} className={field === "email" ? "checkout-address" : undefined}>
+                        {label}{field === "email" && <span className="checkout-optional"> (tùy chọn)</span>}
+                        <input value={shipping[field]} required={field !== "email"} type={type} autoComplete={`section-shipping shipping ${autoComplete}`}
+                          placeholder={placeholder} maxLength={maxLength} {...fieldState(field)}
                           onChange={(event) => props.onShipping(field, event.target.value)} />
-                        {fieldErrors[field] && <span className="checkout-field-error" id={`checkout-${field}-error`}>{fieldErrors[field]}</span>}
+                        {fieldError(field)}
                       </label>
                     ))}
-                    <label className="checkout-address">Địa chỉ nhận hàng
-                      <textarea rows={2} required autoComplete="street-address" value={shipping.address} maxLength={500}
-                        aria-invalid={!!fieldErrors.address} aria-describedby={fieldErrors.address ? "checkout-address-error" : undefined}
-                        onChange={(event) => props.onShipping("address", event.target.value)} />
-                      {fieldErrors.address && <span id="checkout-address-error" className="checkout-field-error">{fieldErrors.address}</span>}
+                    <label>Tỉnh / Thành phố
+                      <select required autoComplete="section-shipping shipping address-level1" value={shipping.province}
+                        {...fieldState("province")} onChange={(event) => props.onShipping("province", event.target.value)}>
+                        <option value="">Chọn tỉnh / thành phố</option>
+                        {deliveryProvinces.map((province) => <option key={province}>{province}</option>)}
+                      </select>
+                      {fieldError("province")}
                     </label>
-                  </div>
+                    <label>Xã / Phường / Đặc khu
+                      <input required autoComplete="section-shipping shipping address-level2" value={shipping.ward}
+                        maxLength={100} placeholder="Ví dụ Phường Cửa Nam" {...fieldState("ward")}
+                        onChange={(event) => props.onShipping("ward", event.target.value)} />
+                      {fieldError("ward")}
+                    </label>
+                    <label className="checkout-address">Địa chỉ chi tiết
+                      <textarea rows={2} required autoComplete="section-shipping shipping street-address" value={shipping.address} maxLength={500}
+                        placeholder="Số nhà, tên đường, thôn/xóm, tòa nhà hoặc số căn hộ" {...fieldState("address")}
+                        onChange={(event) => props.onShipping("address", event.target.value)} />
+                      {fieldError("address")}
+                    </label>
+                    <div className="checkout-address checkout-location">
+                      <div className="checkout-location-actions">
+                        <button type="button" className="checkout-location-button" onClick={captureLocation} disabled={locating}>
+                          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M20 10c0 5-8 11-8 11S4 15 4 10a8 8 0 1 1 16 0Z" /><circle cx="12" cy="10" r="2.5" />
+                          </svg>
+                          {locating ? "Đang lấy vị trí…" : shipping.location ? "Cập nhật vị trí hiện tại" : "Dùng vị trí hiện tại"}
+                        </button>
+                        {locating ? <button type="button" className="store-text-button" onClick={() => {
+                          locationRequest.current += 1;
+                          setLocating(false);
+                        }}>Hủy lấy vị trí</button> : shipping.location &&
+                          <button type="button" className="store-text-button" onClick={() => {
+                            props.onLocation(null);
+                            setLocationError("");
+                          }}>Xóa vị trí</button>}
+                      </div>
+                      {shipping.location ? <p role="status">Đã gắn vị trí giao hàng{shipping.location.accuracy_m != null ? ` · Sai số khoảng ${shipping.location.accuracy_m} m` : ""}.</p>
+                        : <p>Vị trí là tùy chọn và được lưu cùng đơn để hỗ trợ giao hàng.</p>}
+                      {(locationError || fieldErrors.location) && <span className="checkout-field-error" role="alert">{locationError || fieldErrors.location}</span>}
+                    </div>
+                  </fieldset>
                 </section>
                 <section className="checkout-card">
                   <h2>Phương thức thanh toán</h2>
@@ -132,7 +193,7 @@ export default function CartCheckout(props: Props) {
                   </label>
                   <label className="checkout-method">
                     <input type="radio" name="payment" checked={props.method === "VIETQR"} disabled={!props.vietqrAvailable} onChange={() => props.onMethod("VIETQR")} />
-                    <span><strong>Chuyển khoản qua VietQR</strong><small>{props.vietqrAvailable ? "Mã QR sẽ hiển thị sau khi đặt hàng." : "Khả dụng sau khi cửa hàng thiết lập tài khoản nhận tiền."}</small></span>
+                    <span><strong>Chuyển khoản qua VietQR</strong><small>{props.vietqrAvailable ? "Sau khi đặt hàng, quét mã QR có sẵn số tiền và nội dung chuyển khoản." : "Khả dụng sau khi cửa hàng thiết lập tài khoản nhận tiền."}</small></span>
                   </label>
                 </section>
               </form>
@@ -140,15 +201,8 @@ export default function CartCheckout(props: Props) {
           </div>
           <aside className="checkout-card checkout-summary">
             <h2>Tóm tắt đơn hàng</h2>
-            <form className="checkout-promo" onSubmit={props.onApply}>
-              <label htmlFor="promo-code">Mã giảm giá</label>
-              <div>
-                <input id="promo-code" value={props.promo} maxLength={24} placeholder="Nhập mã giảm giá" aria-invalid={!!props.promoError}
-                  onChange={(event) => props.onPromo(event.target.value)} />
-                <button type="submit" disabled={loading || props.applyingCode || !props.promo.trim()}>{props.applyingCode ? "Đang kiểm tra…" : "Áp dụng"}</button>
-              </div>
-              {props.promoError && <span role="alert" className="checkout-field-error">{props.promoError}</span>}
-            </form>
+            <VoucherPicker key={token ?? "guest"} token={token} subtotal={props.subtotal} applied={props.appliedCode}
+              error={props.promoError} busy={loading || props.applyingCode} onSelect={props.onApply} onSignIn={props.onSignIn} />
             <dl>
               <div><dt>Tạm tính</dt><dd>{money(props.subtotal)}</dd></div>
               {props.appliedCode && <div><dt>Giảm giá {props.appliedCode}<button type="button" disabled={loading} className="store-text-button" onClick={props.onRemoveCode}>Bỏ mã</button></dt><dd>−{money(props.discount)}</dd></div>}
@@ -158,7 +212,7 @@ export default function CartCheckout(props: Props) {
               <p>{props.error}</p>
               {props.needsRefresh && <button type="button" disabled={loading} className="store-text-button" onClick={props.onRefresh}>Cập nhật giỏ hàng</button>}
             </div>}
-            {signedIn ? <button type="submit" form="checkout-form" disabled={loading || props.applyingCode} className="checkout-primary">{loading ? "Đang xử lý…" : props.method === "VIETQR" ? "Đặt hàng và nhận mã QR" : "Đặt hàng ngay"}</button>
+            {signedIn ? <button type="submit" form="checkout-form" disabled={loading || props.applyingCode || locating} className="checkout-primary">{loading ? "Đang xử lý…" : props.method === "VIETQR" ? "Đặt hàng và nhận mã QR" : "Đặt hàng ngay"}</button>
               : <button type="button" className="checkout-primary" onClick={props.onSignIn}>Đăng nhập để đặt hàng</button>}
           </aside>
         </div>

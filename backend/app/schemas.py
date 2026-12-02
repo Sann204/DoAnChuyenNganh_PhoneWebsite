@@ -2,7 +2,8 @@ from datetime import date
 from decimal import Decimal
 from typing import Annotated, List, Optional, Dict, Any, Literal
 from urllib.parse import urlsplit
-from pydantic import BaseModel, Field, StringConstraints, field_validator
+from uuid import UUID
+from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 
 SessionId = Annotated[str, StringConstraints(min_length=5, max_length=100)]
 CustomerName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=100)]
@@ -117,11 +118,34 @@ class OrderItemInput(BaseModel):
     quantity: int = Field(..., ge=1, le=20)
     expected_unit_price: Optional[Decimal] = Field(None, ge=0, max_digits=12, decimal_places=2)
 
+class DeliveryLocation(BaseModel):
+    latitude: float = Field(ge=-90, le=90, strict=True)
+    longitude: float = Field(ge=-180, le=180, strict=True)
+    accuracy_m: float | None = Field(default=None, ge=0, allow_inf_nan=False, strict=True)
+
+
 class ShippingAddress(BaseModel):
     recipient_name: CustomerName
     phone: VietnamPhone
-    address: DeliveryAddress
+    address: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=500)]
+    email: Email | None = None
+    province: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=100)] | None = None
+    ward: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=100)] | None = None
+    location: DeliveryLocation | None = None
     _normalize_phone = field_validator("phone", mode="before")(normalize_phone)
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def optional_email(cls, value):
+        return None if isinstance(value, str) and not value.strip() else value
+
+    @model_validator(mode="after")
+    def validate_address_parts(self):
+        if (self.province is None) != (self.ward is None):
+            raise ValueError("Cần nhập cả tỉnh/thành phố và xã/phường.")
+        if self.province is None and len(self.address) < 8:
+            raise ValueError("Nhập địa chỉ giao hàng đầy đủ, từ 8 ký tự.")
+        return self
 
 class ProfileUpdate(BaseModel):
     full_name: CustomerName
@@ -133,6 +157,27 @@ class CheckoutItems(BaseModel):
     items: List[OrderItemInput] = Field(..., min_length=1, max_length=50)
     promo_code: Optional[Annotated[str, StringConstraints(strip_whitespace=True, to_upper=True, pattern=r"^[A-Za-z0-9-]{1,24}$")]] = None
 
+
+class VoucherTerms(BaseModel):
+    percent: int = Field(ge=1, le=100)
+    min_subtotal: int = Field(ge=0, le=9_999_999_999)
+    max_discount: int = Field(gt=0, le=9_999_999_999)
+    valid_days: int = Field(ge=1, le=365)
+
+
+class VoucherGrant(VoucherTerms):
+    user_id: UUID
+
+
+class ShoppingChatTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+
+
+class ShoppingChatRequest(BaseModel):
+    message: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=700)]
+    history: List[ShoppingChatTurn] = Field(default_factory=list, max_length=6)
+
 class OrderCreate(CheckoutItems):
     session_id: SessionId
     shipping_address: ShippingAddress
@@ -141,6 +186,18 @@ class OrderCreate(CheckoutItems):
 
 class PaymentConfirmation(BaseModel):
     reference: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=100)]
+
+class SepayTransfer(BaseModel):
+    id: int = Field(gt=0, le=9223372036854775807)
+    gateway: str = Field(max_length=40)
+    accountNumber: str = Field(max_length=40)
+    subAccount: str | None = Field(default=None, max_length=40)
+    transferType: Literal["in", "out"]
+    transferAmount: Decimal = Field(gt=0, max_digits=12)
+    referenceCode: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    code: str | None = Field(default=None, max_length=255)
+    content: str = Field(max_length=1024)
+
 
 class OrderStatusUpdate(BaseModel):
     status: Literal["PENDING", "CONFIRMED", "SHIPPING", "COMPLETED", "CANCELLED"]

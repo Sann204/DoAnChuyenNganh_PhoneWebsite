@@ -11,7 +11,7 @@ from app.migrations import apply_migrations
 from app.dependencies import get_current_user, get_optional_user, require_admin
 from app.schemas import BehaviorEventCreate, SessionMergeRequest
 from app.services.hybrid_engine import rec_engine, EVENT_WEIGHTS
-from app.routers import products, compatibility, orders, admin_dashboard, auth, business
+from app.routers import products, compatibility, orders, admin_dashboard, auth, business, shopping_chat, vouchers
 
 
 @asynccontextmanager
@@ -167,3 +167,5 @@ app.include_router(orders.router)
 app.include_router(admin_dashboard.router)
 
 app.include_router(business.router)
+app.include_router(vouchers.router)
+app.include_router(shopping_chat.router)

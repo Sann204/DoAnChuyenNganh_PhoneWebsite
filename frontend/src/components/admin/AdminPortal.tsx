@@ -2,8 +2,8 @@
 
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
-import BusinessDashboard from "@/components/admin/BusinessDashboard";
 import AdminDashboardClient from "@/components/admin/AdminDashboardClient";
+import type { AdminTab } from "@/components/admin/adminTabs";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "";
 
@@ -15,7 +15,7 @@ interface AdminSession {
   token: string;
 }
 
-export default function AdminPortal({ section }: { section?: "business" }) {
+export default function AdminPortal({ activeTab }: { activeTab: AdminTab }) {
   const [adminSession, setAdminSession] = useState<AdminSession | null>(
     null
   );
@@ -93,7 +93,7 @@ export default function AdminPortal({ section }: { section?: "business" }) {
   return (
     <div className="min-h-screen flex flex-col bg-slate-100">
       {/* Dedicated Admin Header */}
-      <header className="sticky top-0 z-30 border-b border-slate-800 bg-slate-950 text-white shadow-md">
+      <header id="admin-header" className="sticky top-0 z-30 border-b border-slate-800 bg-slate-950 text-white shadow-md">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-4 py-3.5">
           <div className="flex items-center gap-3">
             <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500 font-black text-slate-950 shadow-sm">
@@ -116,7 +116,6 @@ export default function AdminPortal({ section }: { section?: "business" }) {
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
-            {adminSession && <Link href={section === "business" ? "/admin" : "/admin/kinh-doanh"} className="rounded-xl bg-emerald-500 px-3.5 py-2 text-sm font-bold text-slate-950 hover:bg-emerald-400">{section === "business" ? "Quản lý cửa hàng" : "Tổng quan kinh doanh"}</Link>}
             <Link
               href="/"
               className="rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs font-bold text-slate-200 hover:bg-slate-800"
@@ -207,10 +206,9 @@ export default function AdminPortal({ section }: { section?: "business" }) {
               </form>
             </div>
           </div>
-        ) : section === "business" ? (
-          <BusinessDashboard token={adminSession.token} />
         ) : (
           <AdminDashboardClient
+            activeTab={activeTab}
             jwtAdminToken={adminSession.token}
             adminName={adminSession.fullName}
             adminEmail={adminSession.email}

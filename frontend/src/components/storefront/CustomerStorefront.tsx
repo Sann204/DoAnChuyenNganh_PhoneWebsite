@@ -6,10 +6,13 @@ import ProductDetailClient, {
   VariantInfo,
 } from "@/components/product/ProductDetailClient";
 import ProductVisual from "@/components/product/ProductVisual";
-import CartCheckout, { normalizedPhone, shippingHints, validPhone, type CartItem, type PaymentMethod, type ShippingFields } from "@/components/storefront/CartCheckout";
+import CartCheckout, { type CartItem, type PaymentMethod } from "@/components/storefront/CartCheckout";
 import CustomerProfile, { type CustomerProfileFields } from "@/components/storefront/CustomerProfile";
+import ShoppingChat from "@/components/storefront/ShoppingChat";
 import { variantName } from "@/components/product/variantName";
 import { Catalog, StoreHeader, StoreHero, type ProductItem } from "@/components/storefront/Storefront";
+import { addressFromProfile, deliveryMapUrl, deliveryProvinces, formatShippingAddress, normalizedPhone,
+  shippingDraft, shippingHints, validEmail, validPhone, type ShippingDraft, type ShippingErrors } from "@/lib/shipping";
 import {
   useBehaviorTracker,
   getOrCreateSessionId,
@@ -17,7 +20,6 @@ import {
 } from "@/hooks/useBehaviorTracker";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "";
-const validEmail = (email: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
 const emailHint = "Nhập email đầy đủ, ví dụ ten@gmail.com.";
 
 interface CustomerSession extends CustomerProfileFields {
@@ -41,6 +43,8 @@ interface CheckoutQuote {
 }
 
 interface OrderPayment {
+  orderId: number;
+  payment_status: "UNPAID" | "PAID";
   reference: string;
   account_name: string;
   bank_bin: string;
@@ -112,21 +116,21 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
   const [cancellingOrder, setCancellingOrder] = useState<number | null>(null);
 
   // Form đặt hàng
-  const [checkoutForm, setCheckoutForm] = useState<ShippingFields>({ recipient_name: "", phone: "", address: "" });
+  const [checkoutForm, setCheckoutForm] = useState<ShippingDraft>(() => shippingDraft());
   const [checkoutLoading, setCheckoutLoading] = useState(false);
   const [checkoutError, setCheckoutError] = useState("");
   const [cartRefreshing, setCartRefreshing] = useState(false);
   const checkoutAttempt = useRef<{ body: string; key: string } | null>(null);
   const checkoutInFlight = useRef(false);
-  const [shippingErrors, setShippingErrors] = useState<Partial<ShippingFields>>({});
+  const [shippingErrors, setShippingErrors] = useState<ShippingErrors>({});
   const [needsCartRefresh, setNeedsCartRefresh] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [method, setMethod] = useState<PaymentMethod>("COD");
   const [vietqrAvailable, setVietqrAvailable] = useState(false);
   const [payment, setPayment] = useState<OrderPayment | null>(null);
   const [loadingPayment, setLoadingPayment] = useState(false);
-  const [promo, setPromo] = useState("");
-  const [quote, setQuote] = useState<CheckoutQuote | null>(null);
+  const [storedQuote, setQuote] = useState<(CheckoutQuote & { userId: string | null }) | null>(null);
+  const quote = storedQuote?.userId === customer.userId ? storedQuote : null;
   const [promoError, setPromoError] = useState("");
   const [applyingCode, setApplyingCode] = useState(false);
   const quoteRequest = useRef(0);
@@ -174,12 +178,12 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
     return () => controller.abort();
   }, [authModalOpen, customer.token]);
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
     setTimeout(() => {
       setToastMsg((prev) => (prev === msg ? "" : prev));
     }, 3500);
-  };
+  }, []);
 
   // Khởi tạo dữ liệu danh mục, giỏ hàng và phiên người dùng
   useEffect(() => {
@@ -197,12 +201,7 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
         const parsed: CustomerSession = JSON.parse(savedUser);
         setCustomer(parsed);
         if (parsed.fullName && parsed.userId) {
-          setCheckoutForm((prev) => ({
-            ...prev,
-            recipient_name: parsed.fullName,
-            phone: parsed.phone || prev.phone,
-            address: parsed.address || prev.address,
-          }));
+          setCheckoutForm(shippingDraft(parsed));
         }
       }
     } catch (e) {
@@ -234,7 +233,8 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
         ...prev,
         recipient_name: prev.recipient_name || nextSession.fullName,
         phone: prev.phone || nextSession.phone,
-        address: prev.address || nextSession.address || "",
+        ...(!prev.address && !prev.province && !prev.ward && nextSession.address
+          ? addressFromProfile(nextSession.address) : {}),
       }));
     }
   }, []);
@@ -249,7 +249,8 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
         if (response.status === 401) {
           resetTrackingSession();
           updateCustomerSession(GUEST_SESSION);
-          setCheckoutForm({ recipient_name: "", phone: "", address: "" });
+          setCheckoutForm(shippingDraft());
+          setShippingErrors({});
           return;
         }
         if (response.ok) {
@@ -270,7 +271,7 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
     const data = await response.json();
     if (!response.ok) throw new Error(errorMessage(data.detail, "Không thể lưu hồ sơ khách hàng."));
     updateCustomerSession({ ...customer, fullName: data.full_name, phone: data.phone ?? "", address: data.address ?? "" });
-    setCheckoutForm({ recipient_name: data.full_name, phone: data.phone ?? "", address: data.address ?? "" });
+    setCheckoutForm(shippingDraft({ fullName: data.full_name, phone: data.phone ?? "", address: data.address ?? "" }));
     setShippingErrors({});
   };
 
@@ -279,10 +280,11 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
     resetTrackingSession();
     checkoutAttempt.current = null;
     setMyOrders([]);
-    setCheckoutForm({ recipient_name: "", phone: "", address: "" });
+    setCheckoutForm(shippingDraft());
     setShippingErrors({});
     setProfileOpen(false);
     setPayment(null);
+    clearQuote();
     showToast("Đã đăng xuất tài khoản.");
   };
 
@@ -294,7 +296,6 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
   };
 
   const saveCart = (nextCart: CartItem[]) => {
-    if (quote) setPromo(quote.promo_code);
     clearQuote();
     setNeedsCartRefresh(false);
     setCart(nextCart);
@@ -418,24 +419,27 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
     });
   }, [products, sortBy, silentAiScores]);
 
-  const fetchMyOrders = useCallback(async () => {
+  const fetchMyOrders = useCallback(async (background = false, signal?: AbortSignal) => {
     if (!customer.token) {
       setMyOrders([]);
       return;
     }
     try {
-      setOrdersLoading(true);
-      setOrdersError("");
+      if (!background) {
+        setOrdersLoading(true);
+        setOrdersError("");
+      }
       const res = await fetch(`${API_BASE_URL}/api/v1/orders/me`, {
         headers: { Authorization: `Bearer ${customer.token}` },
+        signal,
       });
       if (!res.ok) throw new Error();
       const data = await res.json();
-      setMyOrders(data.orders || []);
+      if (!signal?.aborted) setMyOrders(data.orders || []);
     } catch (e) {
-      console.error(e);
+      if (!signal?.aborted) console.error(e);
     } finally {
-      setOrdersLoading(false);
+      if (!background && !signal?.aborted) setOrdersLoading(false);
     }
   }, [customer.token]);
 
@@ -444,6 +448,60 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
       fetchMyOrders();
     }
   }, [activeView, fetchMyOrders]);
+
+  const pendingPaymentId = payment?.payment_status === "UNPAID" ? payment.orderId : null;
+  const hasPendingTransfer = myOrders.some((order) =>
+    order.payment_method === "VIETQR" && order.payment_status === "UNPAID" && order.status !== "CANCELLED");
+
+  useEffect(() => {
+    if (pendingPaymentId === null || !customer.token) return;
+    const controller = new AbortController();
+    let timer = 0;
+    const check = async () => {
+      try {
+        const response = await fetch(`${API_BASE_URL}/api/v1/orders/${pendingPaymentId}/payment?status_only=true`, {
+          headers: { Authorization: `Bearer ${customer.token}` },
+          signal: controller.signal,
+          cache: "no-store",
+        });
+        if (response.ok) {
+          const status = await response.json();
+          if (controller.signal.aborted) return;
+          if (status.payment_status === "PAID") {
+            setPayment((current) => current?.orderId === pendingPaymentId ? { ...current, payment_status: "PAID" } : current);
+            void fetchMyOrders(true);
+            return;
+          }
+          if (status.order_status === "CANCELLED") {
+            setPayment((current) => current?.orderId === pendingPaymentId ? null : current);
+            void fetchMyOrders(true);
+            showToast("Đơn hàng đã hủy.");
+            return;
+          }
+        }
+      } catch {
+        // A temporary connection failure is retried by the next check.
+      }
+      if (!controller.signal.aborted) timer = window.setTimeout(check, 6000);
+    };
+    timer = window.setTimeout(check, 4000);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [customer.token, pendingPaymentId, fetchMyOrders, showToast]);
+
+  useEffect(() => {
+    if (activeView !== "ORDERS" || !customer.token || !hasPendingTransfer || pendingPaymentId !== null) return;
+    const controller = new AbortController();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void fetchMyOrders(true, controller.signal);
+    }, 12000);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+    };
+  }, [activeView, customer.token, fetchMyOrders, hasPendingTransfer, pendingPaymentId]);
 
   // Đăng nhập khách hàng
   const signIn = async (demo = false) => {
@@ -714,19 +772,18 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
     variant_id: item.variantId, quantity: item.quantity, expected_unit_price: item.unitPrice,
   }));
 
-  const applyPromo = async (event: React.FormEvent) => {
-    event.preventDefault();
-    const code = promo.trim().toUpperCase();
+  const applyPromo = async (code: string) => {
+    if (!customer.token) return false;
     const requestId = ++quoteRequest.current;
     setPromoError("");
     setApplyingCode(true);
     try {
       const response = await fetch(`${API_BASE_URL}/api/v1/orders/quote`, {
-        method: "POST", headers: { "Content-Type": "application/json" },
+        method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${customer.token}` },
         body: JSON.stringify({ items: checkoutItems(), promo_code: code }),
       });
       const data = await response.json();
-      if (requestId !== quoteRequest.current) return;
+      if (requestId !== quoteRequest.current) return false;
       if (!response.ok) {
         const message = errorMessage(data.detail, "Không thể áp dụng mã giảm giá.");
         if (response.status === 409 || response.status === 404) {
@@ -735,10 +792,11 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
         }
         throw new Error(message);
       }
-      setQuote(data);
-      setPromo("");
+      setQuote({ ...data, userId: customer.userId });
+      return true;
     } catch (failure) {
       if (requestId === quoteRequest.current) setPromoError(failure instanceof Error ? failure.message : "Không thể áp dụng mã giảm giá.");
+      return false;
     } finally {
       if (requestId === quoteRequest.current) setApplyingCode(false);
     }
@@ -756,7 +814,7 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
         void fetchMyOrders();
         showToast("Đơn hàng đã được xác nhận thanh toán.");
       } else {
-        setPayment(data);
+        setPayment({ ...data, orderId: id });
       }
     } catch (failure) {
       setOrdersError(failure instanceof Error ? failure.message : "Không thể tải mã QR của đơn.");
@@ -772,10 +830,22 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
       return;
     }
     if (cart.length === 0 || checkoutInFlight.current || cartRefreshing || applyingCode) return;
-    const errors: Partial<ShippingFields> = {};
-    if (checkoutForm.recipient_name.trim().length < 2 || checkoutForm.recipient_name.trim().length > 100) errors.recipient_name = shippingHints.recipient_name;
-    if (!validPhone(checkoutForm.phone)) errors.phone = shippingHints.phone;
-    if (checkoutForm.address.trim().length < 8 || checkoutForm.address.trim().length > 500) errors.address = shippingHints.address;
+    const errors: ShippingErrors = {};
+    const { recipient_name, phone, email, province, ward, address, location } = checkoutForm;
+    const delivery = {
+      recipient_name: recipient_name.trim(),
+      phone: normalizedPhone(phone),
+      email: email.trim(),
+      province,
+      ward: ward.trim(),
+      address: address.trim(),
+    };
+    if (delivery.recipient_name.length < 2 || delivery.recipient_name.length > 100) errors.recipient_name = shippingHints.recipient_name;
+    if (!validPhone(phone)) errors.phone = shippingHints.phone;
+    if (delivery.email && (!validEmail(delivery.email) || delivery.email.length > 150)) errors.email = shippingHints.email;
+    if (!deliveryProvinces.includes(province)) errors.province = shippingHints.province;
+    if (delivery.ward.length < 2 || delivery.ward.length > 100) errors.ward = shippingHints.ward;
+    if (delivery.address.length < 2 || delivery.address.length > 500) errors.address = shippingHints.address;
     setShippingErrors(errors);
     if (Object.keys(errors).length) {
       setCheckoutError("Vui lòng sửa thông tin giao hàng được đánh dấu.");
@@ -789,11 +859,7 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
     setNeedsCartRefresh(false);
     const body = JSON.stringify({
       session_id: getOrCreateSessionId(),
-      shipping_address: {
-        recipient_name: checkoutForm.recipient_name.trim(),
-        phone: normalizedPhone(checkoutForm.phone),
-        address: checkoutForm.address.trim(),
-      },
+      shipping_address: { ...delivery, email: delivery.email || null, location },
       payment_method: method,
       promo_code: quote?.promo_code ?? null,
       expected_total: Number((Number(quote?.total_amount ?? totalCartAmount)).toFixed(2)),
@@ -815,23 +881,26 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
       if (!response.ok) {
         if (response.status === 401) {
           updateCustomerSession(GUEST_SESSION);
+          setCheckoutForm(shippingDraft());
           setAuthModalOpen(true);
         }
         if (Array.isArray(data.detail)) {
-          const nextErrors: Partial<ShippingFields> = {};
+          const nextErrors: ShippingErrors = {};
           for (const issue of data.detail) {
-            const field = issue.loc?.[2] as keyof ShippingFields;
+            const field = issue.loc?.[2] as keyof ShippingDraft;
             if (issue.loc?.[1] === "shipping_address" && shippingHints[field]) nextErrors[field] = shippingHints[field];
           }
           setShippingErrors(nextErrors);
         }
         setNeedsCartRefresh(response.status === 409 || response.status === 404);
-        setCheckoutError(errorMessage(data.detail, "Không thể đặt hàng. Vui lòng kiểm tra thông tin đã nhập."));
+        const message = errorMessage(data.detail, "Không thể đặt hàng. Vui lòng kiểm tra thông tin đã nhập.");
+        if (quote && response.status === 422 && message.startsWith("Mã giảm giá")) clearQuote();
+        setCheckoutError(message);
         return;
       }
       checkoutAttempt.current = null;
       saveCart([]);
-      setPromo("");
+      setCheckoutForm((current) => ({ ...current, location: null }));
       setMethod("COD");
       showStore();
       setActiveView("ORDERS");
@@ -1086,7 +1155,7 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
               </button>
             </div>
 
-            {ordersError && <div className="rounded-xl bg-rose-50 p-3 text-rose-800" role="alert">{ordersError} <button type="button" className="underline" onClick={fetchMyOrders}>Thử lại</button></div>}
+            {ordersError && <div className="rounded-xl bg-rose-50 p-3 text-rose-800" role="alert">{ordersError} <button type="button" className="underline" onClick={() => void fetchMyOrders()}>Thử lại</button></div>}
             {ordersLoading ? (
               <div className="p-12 text-center text-sm text-slate-500">
                 Đang tải lịch sử đơn hàng...
@@ -1112,9 +1181,11 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
                         <span className="font-mono text-sm font-black text-indigo-600">
                           Mã đơn: #{ord.order_code}
                         </span>
-                        <span className="ml-3 rounded bg-slate-100 px-2.5 py-0.5 text-xs font-bold text-slate-600">
+                        <span className={`ml-3 inline-block rounded px-2.5 py-0.5 text-xs font-bold ${
+                          ord.payment_method === "VIETQR" && ord.payment_status === "PAID" ? "bg-emerald-100 text-emerald-800" : "bg-slate-100 text-slate-600"
+                        }`}>
                           {ord.payment_method === "VIETQR" ? "VietQR" : ord.payment_method}
-                          {ord.payment_method === "VIETQR" && (ord.payment_status === "PAID" ? " · Đã thanh toán" : " · Chờ chuyển khoản")}
+                          {ord.payment_method === "VIETQR" && (ord.payment_status === "PAID" ? " · Đã thanh toán" : ord.status === "CANCELLED" ? " · Chưa thanh toán" : " · Chờ chuyển khoản")}
                         </span>
                       </div>
                       <div className="flex items-center gap-3">
@@ -1156,7 +1227,11 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
                       ))}
                     </div>
                     <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-sm text-slate-600">
-                      <span>{new Date(ord.created_at).toLocaleDateString("vi-VN")}{ord.shipping_address?.address ? ` · ${ord.shipping_address.address}` : ""}</span>
+                      <div className="min-w-0 break-words">
+                        <span>{new Date(ord.created_at).toLocaleDateString("vi-VN")}{ord.shipping_address?.address ? ` · ${formatShippingAddress(ord.shipping_address)}` : ""}</span>
+                        {ord.shipping_address?.email && <p>Email giao hàng {ord.shipping_address.email}</p>}
+                        {ord.shipping_address?.location && <a className="store-text-button" href={deliveryMapUrl(ord.shipping_address.location)} target="_blank" rel="noopener noreferrer">Xem vị trí trên Google Maps</a>}
+                      </div>
                       {ord.promo_code && <span className="font-medium text-emerald-800">Giảm {formatVND(Number(ord.discount_amount))} · {ord.promo_code}</span>}
                       {ord.payment_method === "VIETQR" && ord.payment_status !== "PAID" && ord.status !== "CANCELLED" && <button type="button" disabled={loadingPayment} onClick={() => showOrderPayment(ord.id)} className="store-primary rounded-lg px-3 py-2">Xem mã VietQR</button>}
                       {ord.status === "PENDING" && !(ord.payment_method === "VIETQR" && ord.payment_status === "PAID") && <button type="button" disabled={cancellingOrder !== null} className="rounded-lg border border-rose-200 px-3 py-2 text-rose-700 disabled:opacity-50" onClick={() => handleCancelOrder(ord.id)}>
@@ -1169,27 +1244,33 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
             )}
           </div>
         )}
-        {activeView === "CART" && <CartCheckout
+        {activeView === "CART" && <CartCheckout key={customer.userId ?? "guest"}
           cart={cart.map((item) => ({
             ...item,
             imageUrl: products.find((product) => product.id === item.productId)?.variants
               ?.find((variant) => variant.id === item.variantId)?.image_url ?? item.imageUrl,
-          }))} shipping={checkoutForm} fieldErrors={shippingErrors} signedIn={!!customer.token}
+          }))} shipping={checkoutForm} fieldErrors={shippingErrors} token={customer.token}
           loading={checkoutLoading || cartRefreshing} error={checkoutError} needsRefresh={needsCartRefresh}
           method={method} vietqrAvailable={vietqrAvailable} subtotal={Number(quote?.subtotal ?? totalCartAmount)}
-          discount={Number(quote?.discount_amount ?? 0)} promo={promo} appliedCode={quote?.promo_code ?? ""}
+          discount={Number(quote?.discount_amount ?? 0)} appliedCode={quote?.promo_code ?? ""}
           promoError={promoError} applyingCode={applyingCode}
           onShipping={(field, value) => {
-            setCheckoutForm({ ...checkoutForm, [field]: value });
-            setShippingErrors({ ...shippingErrors, [field]: undefined });
+            setCheckoutForm((current) => ({ ...current, [field]: value }));
+            setShippingErrors((current) => ({ ...current, [field]: undefined }));
             if (!needsCartRefresh) setCheckoutError("");
           }}
-          onMethod={setMethod} onPromo={(value) => { setPromo(value); setPromoError(""); }}
+          onLocation={(location) => {
+            setCheckoutForm((current) => ({ ...current, location }));
+            setShippingErrors((current) => ({ ...current, location: undefined }));
+            if (!needsCartRefresh) setCheckoutError("");
+          }}
+          onMethod={setMethod}
           onApply={applyPromo} onRemoveCode={clearQuote} onOpenProduct={handleOpenProduct}
           onQuantity={handleUpdateCartQty} onRefresh={refreshCart} onCheckout={handleCheckoutSubmit}
           onSignIn={() => { setAuthError(""); setAuthModalOpen(true); }} onContinueShopping={showStore}
         />}
       </main>
+      <ShoppingChat onOpenProduct={handleOpenProduct} hidden={authModalOpen || profileOpen || compareOpen || !!payment} />
 
       {profileOpen && customer.token && <CustomerProfile
         key={customer.userId} profile={customer} onSave={saveProfile} onClose={() => setProfileOpen(false)} onLogout={logout}
@@ -1200,15 +1281,27 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
             <h2 id="qr-title">Chuyển khoản VietQR</h2>
             <button type="button" aria-label="Đóng mã QR" onClick={() => setPayment(null)} className="rounded-lg bg-slate-100 px-3 py-1">✕</button>
           </div>
-          <p>Sử dụng ứng dụng ngân hàng để quét mã và kiểm tra thông tin người nhận.</p>
-          <img src={payment.qr_image} alt={`Mã VietQR cho đơn ${payment.reference}`} className="mx-auto h-52 w-52 rounded-lg border border-slate-200" />
-          <dl className="space-y-1 text-sm">
-            <div className="flex justify-between gap-3"><dt>Người nhận</dt><dd className="text-right font-bold">{payment.account_name}</dd></div>
-            <div className="flex justify-between gap-3"><dt>Số tài khoản</dt><dd>{payment.account_number} · BIN {payment.bank_bin}</dd></div>
-            <div className="flex justify-between gap-3"><dt>Số tiền</dt><dd className="font-bold">{formatVND(Number(payment.amount))}</dd></div>
-            <div className="flex justify-between gap-3"><dt>Nội dung</dt><dd className="font-mono">{payment.reference}</dd></div>
-          </dl>
-          <p className="rounded-lg bg-emerald-50 p-3 text-sm text-emerald-900">Trạng thái được cập nhật sau khi cửa hàng đối soát giao dịch.</p>
+          {payment.payment_status === "PAID" ? <>
+            <p role="status" className="rounded-lg bg-emerald-50 p-3 text-emerald-900">
+              <strong>Đã thanh toán</strong>
+              <span className="block">Đã ghi nhận {formatVND(Number(payment.amount))} cho đơn {payment.reference}.</span>
+            </p>
+            <button type="button" onClick={() => setPayment(null)} className="store-primary rounded-lg px-3 py-2">Xem đơn hàng</button>
+          </> : <>
+            <p>Quét mã bằng ứng dụng ngân hàng. Kiểm tra người nhận, số tiền và giữ nguyên nội dung chuyển khoản.</p>
+            <img src={payment.qr_image} alt={`Mã VietQR cho đơn ${payment.reference}`} className="mx-auto h-52 w-52 rounded-lg border border-slate-200" />
+            <dl className="space-y-1 text-sm">
+              <div className="flex justify-between gap-3"><dt>Người nhận</dt><dd className="text-right font-bold">{payment.account_name}</dd></div>
+              <div className="flex justify-between gap-3"><dt>Ngân hàng</dt><dd>{payment.bank_bin === "970418" ? "BIDV" : payment.bank_bin}</dd></div>
+              <div className="flex justify-between gap-3"><dt>Số tài khoản</dt><dd>{payment.account_number}</dd></div>
+              <div className="flex justify-between gap-3"><dt>Số tiền</dt><dd className="font-bold">{formatVND(Number(payment.amount))}</dd></div>
+              <div className="flex justify-between gap-3"><dt>Nội dung</dt><dd className="font-mono">{payment.reference}</dd></div>
+            </dl>
+            <p role="status" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
+              <strong>Đang chờ xác nhận giao dịch</strong>
+              <span className="block">Trạng thái sẽ tự cập nhật tại đây và trong Đơn hàng sau khi giao dịch được đối soát.</span>
+            </p>
+          </>}
         </div>
       </div>}
 

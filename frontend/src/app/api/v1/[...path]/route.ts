@@ -23,7 +23,7 @@ async function forward(request: NextRequest, { params }: { params: Promise<{ pat
       body: request.method === "GET" ? undefined : await request.arrayBuffer(),
       cache: "no-store",
       redirect: "manual",
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(path[0] === "chat" ? 30000 : 15000),
     });
     const responseHeaders = new Headers({ "cache-control": "no-store" });
     for (const name of ["content-type", "www-authenticate"]) {

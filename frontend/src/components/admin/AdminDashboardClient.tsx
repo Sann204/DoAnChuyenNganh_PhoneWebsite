@@ -1,12 +1,27 @@
 "use client";
 
-import React, { useEffect, useState, useCallback } from "react";
+import React, { useEffect, useState, useCallback, useRef } from "react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
 
 import GalleryFields from "@/components/admin/GalleryFields";
+import AdminVouchers from "@/components/admin/AdminVouchers";
+import BusinessDashboard from "@/components/admin/BusinessDashboard";
+import { adminTabUrls, type AdminTab } from "@/components/admin/adminTabs";
 import InventoryHistory from "@/components/admin/InventoryHistory";
 import { variantGallery, type GalleryImage } from "@/components/product/gallery";
+import { deliveryMapUrl, formatShippingAddress } from "@/lib/shipping";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "";
+const orderFilters = [
+  { value: "", label: "Tất cả" },
+  { value: "PENDING", label: "PENDING" },
+  { value: "CONFIRMED", label: "CONFIRMED" },
+  { value: "SHIPPING", label: "SHIPPING" },
+  { value: "COMPLETED", label: "COMPLETED" },
+  { value: "CANCELLED", label: "CANCELLED" },
+  { value: "VIETQR_PAID", label: "Đã thanh toán qua VietQR" },
+];
 
 interface DashboardData {
   summary: {
@@ -47,6 +62,7 @@ interface DashboardData {
 }
 
 interface AdminProps {
+  activeTab: AdminTab;
   jwtAdminToken: string;
   adminName?: string;
   adminEmail?: string;
@@ -75,12 +91,11 @@ const ALGO_BADGE_CONFIG: Record<
 };
 
 export default function AdminDashboardClient({
+  activeTab: subTab,
   jwtAdminToken,
   onLogout,
 }: AdminProps) {
-  const [subTab, setSubTab] = useState<
-    "ORDERS" | "PRODUCTS" | "USERS" | "AI_CENTER"
-  >("AI_CENTER");
+  const router = useRouter();
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [accessDeniedMsg, setAccessDeniedMsg] = useState<string>("");
@@ -93,6 +108,19 @@ export default function AdminDashboardClient({
   const [categories, setCategories] = useState<any[]>([]);
   const [showAddModal, setShowAddModal] = useState<boolean>(false);
   const [editingProduct, setEditingProduct] = useState<any | null>(null);
+  const productEditorHeading = useRef<HTMLHeadingElement>(null);
+  const focusProductEditor = useCallback(() => {
+    const heading = productEditorHeading.current;
+    if (!heading) return;
+    const headerHeight = document.getElementById("admin-header")?.offsetHeight ?? 0;
+    const top = window.scrollY + heading.getBoundingClientRect().top - headerHeight - 24;
+    heading.focus({ preventScroll: true });
+    window.scrollTo({ top, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
+  }, []);
+  const editingProductId = editingProduct?.id;
+  useEffect(() => {
+    if (editingProductId != null) focusProductEditor();
+  }, [editingProductId, focusProductEditor]);
   const [productEditError, setProductEditError] = useState("");
   const [compatList, setCompatList] = useState<any[]>([]);
   const [newCompat, setNewCompat] = useState({
@@ -129,6 +157,7 @@ export default function AdminDashboardClient({
   const [paymentReference, setPaymentReference] = useState("");
   const [savingPayment, setSavingPayment] = useState(false);
   const [orderStatusFilter, setOrderStatusFilter] = useState<string>("");
+  const orderRequestVersion = useRef(0);
 
   // Users & Per-User AI state
   const [usersData, setUsersData] = useState<{
@@ -210,21 +239,23 @@ export default function AdminDashboardClient({
     }
   }, [jwtAdminToken]);
 
-  const fetchAdminOrders = useCallback(async () => {
+  const fetchAdminOrders = useCallback(async (signal?: AbortSignal) => {
     if (!jwtAdminToken) return;
+    const version = ++orderRequestVersion.current;
     try {
-      const q = orderStatusFilter
-        ? `?status_filter=${encodeURIComponent(orderStatusFilter)}`
-        : "";
+      const q = orderStatusFilter === "VIETQR_PAID"
+        ? "?vietqr_paid=true"
+        : orderStatusFilter ? `?status_filter=${encodeURIComponent(orderStatusFilter)}` : "";
       const res = await fetch(`${API_BASE_URL}/api/v1/admin/orders${q}`, {
         headers: { Authorization: `Bearer ${jwtAdminToken}` },
+        signal,
       });
       if (res.ok) {
         const d = await res.json();
-        setAdminOrders(d.orders || []);
+        if (!signal?.aborted && version === orderRequestVersion.current) setAdminOrders(d.orders || []);
       }
     } catch (e) {
-      console.error(e);
+      if (!signal?.aborted) console.error(e);
     }
   }, [jwtAdminToken, orderStatusFilter]);
 
@@ -246,9 +277,20 @@ export default function AdminDashboardClient({
   useEffect(() => {
     fetchOverview();
     fetchUsersRBAC();
-    fetchAdminOrders();
     fetchAdminProducts();
-  }, [fetchOverview, fetchUsersRBAC, fetchAdminOrders, fetchAdminProducts]);
+  }, [fetchOverview, fetchUsersRBAC, fetchAdminProducts]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchAdminOrders(controller.signal);
+    const timer = subTab === "orders" ? window.setInterval(() => {
+      if (!document.hidden) void fetchAdminOrders(controller.signal);
+    }, 15000) : undefined;
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+    };
+  }, [fetchAdminOrders, subTab]);
 
   const formatVND = (p: number) =>
     new Intl.NumberFormat("vi-VN", {
@@ -600,33 +642,35 @@ export default function AdminDashboardClient({
           </div>
         </div>
 
-        {/* 4 Core Admin Modules */}
-        <div className="mt-6 flex flex-wrap gap-2.5 border-t border-white/10 pt-4">
-          {[
+        <nav aria-label="Điều hướng quản trị" className="mt-6 flex flex-wrap gap-2.5 border-t border-white/10 pt-4">
+          {([
             {
-              id: "AI_CENTER",
+              id: "ai",
               label: "🧠 Hệ thống AI & Gợi ý Ngầm theo Tài khoản",
             },
             {
-              id: "ORDERS",
+              id: "orders",
               label: `📦 Quản lý Đơn hàng (${
                 adminOrders.length || data?.summary.total_orders || 0
               })`,
             },
             {
-              id: "PRODUCTS",
+              id: "products",
               label: `📱 Quản lý Sản phẩm & Kho (${
                 adminProducts.length || data?.summary.active_products || 12
               })`,
             },
             {
-              id: "USERS",
+              id: "users",
               label: `👥 Quản lý Người dùng (${usersData.users.length || 4})`,
             },
-          ].map((tab) => (
-            <button
+            { id: "vouchers", label: "Mã giảm giá" },
+            { id: "business", label: "Tổng quan kinh doanh" },
+          ] satisfies { id: AdminTab; label: string }[]).map((tab) => (
+            <Link
               key={tab.id}
-              onClick={() => setSubTab(tab.id as any)}
+              href={adminTabUrls[tab.id]}
+              aria-current={subTab === tab.id ? "page" : undefined}
               className={`rounded-xl px-4 py-2.5 text-xs font-extrabold transition ${
                 subTab === tab.id
                   ? "bg-white text-slate-900 shadow-sm"
@@ -634,10 +678,13 @@ export default function AdminDashboardClient({
               }`}
             >
               {tab.label}
-            </button>
+            </Link>
           ))}
-        </div>
+        </nav>
       </div>
+
+      {subTab === "business" && <BusinessDashboard token={jwtAdminToken} />}
+      {subTab === "vouchers" && <AdminVouchers token={jwtAdminToken} customers={customerAccounts.filter((customer) => customer.is_active)} />}
 
       {toastMsg && (
         <div className="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-bold text-emerald-800 shadow-sm flex items-center justify-between">
@@ -654,7 +701,7 @@ export default function AdminDashboardClient({
       {/* =====================================================================
           MODULE 1: AI CENTER & PER-USER SILENT RECOMMENDATIONS INSPECTOR
          ===================================================================== */}
-      {subTab === "AI_CENTER" && (
+      {subTab === "ai" && (
         <div className="space-y-6">
           {/* 5 KPI Summary Cards */}
           {data && (
@@ -1009,7 +1056,7 @@ export default function AdminDashboardClient({
       {/* =====================================================================
           MODULE 2: ORDERS MANAGEMENT
          ===================================================================== */}
-      {subTab === "ORDERS" && (
+      {subTab === "orders" && (
         <div className="space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
             <div>
@@ -1023,25 +1070,20 @@ export default function AdminDashboardClient({
                 <code className="font-bold">COMPLETED</code>).
               </p>
             </div>
-            <div className="flex flex-wrap gap-1.5">
-              {[
-                "",
-                "PENDING",
-                "CONFIRMED",
-                "SHIPPING",
-                "COMPLETED",
-                "CANCELLED",
-              ].map((st) => (
+            <div role="group" aria-label="Lọc đơn hàng" className="flex flex-wrap gap-1.5">
+              {orderFilters.map(({ value, label }) => (
                 <button
-                  key={st || "ALL"}
-                  onClick={() => setOrderStatusFilter(st)}
+                  type="button"
+                  key={value}
+                  aria-pressed={orderStatusFilter === value}
+                  onClick={() => setOrderStatusFilter(value)}
                   className={`rounded-xl px-3 py-1.5 text-xs font-bold ${
-                    orderStatusFilter === st
+                    orderStatusFilter === value
                       ? "bg-slate-900 text-white"
                       : "bg-slate-100 text-slate-600 hover:bg-slate-200"
                   }`}
                 >
-                  {st || "Tất cả"}
+                  {label}
                 </button>
               ))}
             </div>
@@ -1049,7 +1091,7 @@ export default function AdminDashboardClient({
 
           {adminOrders.length === 0 ? (
             <div className="rounded-2xl border border-slate-200 bg-white p-12 text-center text-sm text-slate-500">
-              Chưa có đơn hàng nào ở trạng thái này.
+              {orderStatusFilter === "VIETQR_PAID" ? "Chưa có đơn đã thanh toán qua VietQR." : "Chưa có đơn hàng nào ở trạng thái này."}
             </div>
           ) : (
             <div className="space-y-4">
@@ -1068,8 +1110,15 @@ export default function AdminDashboardClient({
                       </span>
                       <span className="ml-3 rounded bg-slate-100 px-2 py-0.5 text-[11px] font-bold text-slate-600">
                         Thanh toán: {ord.payment_method}
-                        {ord.payment_method === "VIETQR" && (ord.payment_status === "PAID" ? " · Đã nhận tiền" : " · Chờ chuyển khoản")}
                       </span>
+                      {ord.payment_method === "VIETQR" && (
+                        <span className={`ml-2 inline-block rounded px-2 py-0.5 text-[11px] font-bold ${
+                          ord.payment_status === "PAID" ? "bg-emerald-100 text-emerald-800"
+                            : ord.status === "CANCELLED" ? "bg-slate-100 text-slate-600" : "bg-amber-100 text-amber-900"
+                        }`}>
+                          {ord.payment_status === "PAID" ? "Đã thanh toán" : ord.status === "CANCELLED" ? "Chưa thanh toán" : "Chờ chuyển khoản"}
+                        </span>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-2">
@@ -1115,18 +1164,22 @@ export default function AdminDashboardClient({
                     <div className="lg:col-span-5 flex flex-col justify-between rounded-xl bg-slate-50 p-3 text-xs">
                       <div>
                         <div className="font-bold text-slate-700">
-                          Địa chỉ nhận hàng:
+                          Thông tin giao hàng
                         </div>
-                        <div className="mt-0.5 text-slate-600">
-                          {ord.shipping_address?.recipient_name} •{" "}
-                          {ord.shipping_address?.phone}
-                          <br />
-                          {ord.shipping_address?.address}
+                        <div className="mt-0.5 break-words text-slate-600">
+                          <p>{[ord.shipping_address?.recipient_name, ord.shipping_address?.phone].filter(Boolean).join(" · ")}</p>
+                          <p>{formatShippingAddress(ord.shipping_address)}</p>
+                          {ord.shipping_address?.email && <p>Email giao hàng {ord.shipping_address.email}</p>}
+                          {ord.shipping_address?.location && <a className="mt-1 inline-block font-semibold text-emerald-800 underline"
+                            href={deliveryMapUrl(ord.shipping_address.location)} target="_blank" rel="noopener noreferrer">Xem vị trí trên Google Maps</a>}
                         </div>
                       </div>
 
                       {ord.promo_code && <p className="mt-3 text-sm font-semibold text-emerald-800">Mã {ord.promo_code} · Giảm {formatVND(Number(ord.discount_amount))}</p>}
                       {ord.payment_reference && <p className="mt-3 text-sm">Mã giao dịch ngân hàng: {ord.payment_reference}</p>}
+                      {ord.payment_method === "VIETQR" && ord.paid_at && (
+                        <p className="mt-1 text-sm text-slate-700">Ghi nhận lúc {new Date(ord.paid_at).toLocaleString("vi-VN", { timeZone: "Asia/Ho_Chi_Minh" })}</p>
+                      )}
                       {ord.payment_method === "VIETQR" && ord.payment_status !== "PAID" && ord.status !== "CANCELLED" && (
                         confirmingPayment === ord.id ? (
                           <form className="mt-3 flex flex-wrap items-end gap-2" onSubmit={(event) => void handleConfirmPayment(event, ord.id)}>
@@ -1195,7 +1248,7 @@ export default function AdminDashboardClient({
       {/* =====================================================================
           MODULE 3: PRODUCTS, INVENTORY & HARDWARE COMPATIBILITY
          ===================================================================== */}
-      {subTab === "PRODUCTS" && (
+      {subTab === "products" && (
         <div className="space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
             <div>
@@ -1368,11 +1421,13 @@ export default function AdminDashboardClient({
 
           {editingProduct && (
             <form
+              aria-labelledby="edit-product-heading"
               onSubmit={handleUpdateProduct}
               className="rounded-2xl border-2 border-amber-300 bg-amber-50/40 p-5 shadow-sm space-y-4"
             >
               <div className="flex items-center justify-between">
-                <h3 className="text-sm font-extrabold text-slate-900">
+                <h3 id="edit-product-heading" ref={productEditorHeading} tabIndex={-1}
+                  className="text-sm font-extrabold text-slate-900">
                   Chỉnh sửa Sản phẩm #{editingProduct.id}
                 </h3>
                 <button
@@ -1507,9 +1562,11 @@ export default function AdminDashboardClient({
                     </td>
                     <td className="p-3 text-right space-x-1.5">
                       <button
+                        type="button"
                         onClick={() => {
                           setProductEditError("");
                           setEditingProduct({ ...p, variant: p.variants?.[0], gallery: variantGallery(p.variants?.[0]) });
+                          if (editingProductId === p.id) focusProductEditor();
                         }}
                         className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-bold text-slate-700 hover:bg-slate-100"
                       >
@@ -1667,7 +1724,7 @@ export default function AdminDashboardClient({
       {/* =====================================================================
           MODULE 4: USERS MANAGEMENT & RBAC ROLES
          ===================================================================== */}
-      {subTab === "USERS" && (
+      {subTab === "users" && (
         <div className="space-y-6">
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             {usersData.roles.map((r) => (
@@ -1768,7 +1825,7 @@ export default function AdminDashboardClient({
                         <button
                           onClick={() => {
                             setSelectedAiUserId(u.id);
-                            setSubTab("AI_CENTER");
+                            router.push(adminTabUrls.ai);
                           }}
                           className="rounded-lg bg-indigo-50 px-3 py-1.5 text-xs font-extrabold text-indigo-700 hover:bg-indigo-100"
                         >

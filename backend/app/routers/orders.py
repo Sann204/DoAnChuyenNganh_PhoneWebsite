@@ -1,26 +1,31 @@
 import hashlib
+import hmac
 import json
 import logging
+import os
+import re
 import uuid
 from collections import Counter
-from decimal import Decimal, ROUND_DOWN
-from typing import Optional
+from decimal import Decimal
+from typing import Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Header, Query, status
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.dependencies import get_current_user, require_admin
-from app.schemas import CheckoutItems, OrderCreate, OrderStatusUpdate, PaymentConfirmation
+from app.dependencies import get_current_user, get_optional_user, require_admin
+from app.schemas import CheckoutItems, OrderCreate, OrderStatusUpdate, PaymentConfirmation, SepayTransfer
 from app.services.hybrid_engine import rec_engine
 from app.services.inventory import record_stock_movement
 from app.services.vietqr import configured_receiver, payment_details
+from app.services.vouchers import issue_loyalty_vouchers, voucher_discount
 
 router = APIRouter(tags=["Orders Management"])
 
 
 logger = logging.getLogger(__name__)
+VIETQR_ORDER_CODE = re.compile(r"(?<![A-Z0-9])ORD[- ]?([A-F0-9]{16})(?![A-Z0-9])", re.IGNORECASE)
 ORDER_TRANSITIONS = {
     "PENDING": {"CONFIRMED", "CANCELLED"},
     "CONFIRMED": {"SHIPPING", "CANCELLED"},
@@ -97,18 +102,8 @@ def price_items(db, quantities, expected_prices, *, lock=False):
     return subtotal, verified
 
 
-def order_totals(db, subtotal, code):
-    discount = Decimal("0")
-    if code:
-        promo = db.execute(text("""
-            SELECT percent, min_subtotal, max_discount FROM promotions WHERE code = :code AND is_active
-        """), {"code": code}).mappings().first()
-        if not promo:
-            raise HTTPException(status_code=422, detail="Mã giảm giá không hợp lệ hoặc đã hết hiệu lực")
-        if subtotal < promo["min_subtotal"]:
-            minimum = f"{int(promo['min_subtotal']):,}".replace(",", ".")
-            raise HTTPException(status_code=422, detail=f"Mã {code} áp dụng cho đơn từ {minimum} ₫")
-        discount = min(promo["max_discount"], (subtotal * promo["percent"] / 100).quantize(Decimal("1"), rounding=ROUND_DOWN))
+def order_totals(db, subtotal, code, user_id, *, lock=False):
+    discount = voucher_discount(db, subtotal, code, user_id, lock=lock)
     total = subtotal - discount
     if total > Decimal("9999999999.99"):
         raise HTTPException(status_code=422, detail="Tổng tiền vượt quá giới hạn cho một đơn")
@@ -121,9 +116,13 @@ def payment_options():
 
 
 @router.post("/api/v1/orders/quote")
-def quote_order(payload: CheckoutItems, db: Session = Depends(get_db)):
+def quote_order(
+    payload: CheckoutItems,
+    customer: dict | None = Depends(get_optional_user),
+    db: Session = Depends(get_db),
+):
     subtotal, _ = price_items(db, *item_quantities(payload.items))
-    return order_totals(db, subtotal, payload.promo_code)
+    return order_totals(db, subtotal, payload.promo_code, customer["user_id"] if customer else None)
 
 
 @router.post("/api/v1/orders", status_code=status.HTTP_201_CREATED)
@@ -137,7 +136,7 @@ def create_order(
     checkout_id = idempotency_key or uuid.uuid4()
     fingerprint = hashlib.sha256(f"{user_id}:{checkout_id}".encode()).hexdigest()
     order_code = f"ORD-{fingerprint[:16].upper()}"
-    shipping_address = payload.shipping_address.model_dump()
+    shipping_address = payload.shipping_address.model_dump(exclude_none=True)
 
     attempt_id = db.execute(text("""
         INSERT INTO checkout_attempts (user_id, session_id, request_key, items)
@@ -178,7 +177,7 @@ def create_order(
                 return order_receipt(existing)
 
         subtotal, verified_items = price_items(db, quantities, expected_prices, lock=True)
-        totals = order_totals(db, subtotal, payload.promo_code)
+        totals = order_totals(db, subtotal, payload.promo_code, user_id, lock=True)
         total = totals["total_amount"]
         if payload.expected_total is not None and total != payload.expected_total:
             raise HTTPException(status_code=409, detail="Tổng tiền đã thay đổi. Vui lòng kiểm tra lại giỏ hàng.")
@@ -201,6 +200,11 @@ def create_order(
             "addr": json.dumps(shipping_address, ensure_ascii=False), "pmethod": payload.payment_method,
             "receiver": json.dumps(receiver, ensure_ascii=False) if receiver else None,
         }).mappings().one()
+        if payload.promo_code:
+            db.execute(text("""
+                UPDATE customer_vouchers SET redeemed_at = clock_timestamp(), redeemed_order_id = :oid
+                WHERE code = :code AND user_id = :uid
+            """), {"oid": order["id"], "code": payload.promo_code, "uid": user_id})
         db.execute(text("""
             UPDATE product_variants SET stock_quantity = stock_quantity - :qty WHERE id = :vid
         """), [{"qty": item["qty"], "vid": item["vid"]} for item in verified_items])
@@ -241,7 +245,7 @@ def get_my_orders(
 ):
     orders = db.execute(text("""
         SELECT o.id, o.order_code, o.total_amount, o.subtotal, o.discount_amount, o.promo_code, o.payment_method,
-               o.payment_status, o.status, o.shipping_address, o.created_at,
+               o.payment_status, o.paid_at, o.status, o.shipping_address, o.created_at,
                json_agg(json_build_object(
                    'product_id', oi.product_id,
                    'product_name', p.name,
@@ -267,17 +271,15 @@ def get_my_orders(
 @router.get("/api/v1/admin/orders")
 def admin_list_orders(
     status_filter: Optional[str] = Query(None),
+    vietqr_paid: bool = False,
     limit: int = Query(50, ge=1, le=200),
     admin: dict = Depends(require_admin),
     db: Session = Depends(get_db)
 ):
-    where_clause = "WHERE o.status = :st" if status_filter else ""
-    params = {"st": status_filter, "limit": limit} if status_filter else {"limit": limit}
-
-    rows = db.execute(text(f"""
+    rows = db.execute(text("""
         SELECT o.id, o.order_code, o.user_id::text, u.full_name, u.email, u.phone,
                o.total_amount, o.subtotal, o.discount_amount, o.promo_code, o.payment_method,
-               o.payment_status, o.payment_reference, o.status, o.shipping_address, o.created_at,
+               o.payment_status, o.paid_at, o.payment_reference, o.status, o.shipping_address, o.created_at,
                COALESCE(json_agg(json_build_object(
                    'product_id', oi.product_id,
                    'product_name', p.name,
@@ -293,11 +295,12 @@ def admin_list_orders(
         LEFT JOIN order_items oi ON o.id = oi.order_id
         LEFT JOIN products p ON oi.product_id = p.id
         LEFT JOIN product_variants pv ON oi.variant_id = pv.id
-        {where_clause}
+        WHERE (CAST(:st AS text) IS NULL OR o.status = :st)
+          AND (NOT :vietqr_paid OR (o.payment_method = 'VIETQR' AND o.payment_status = 'PAID'))
         GROUP BY o.id, u.full_name, u.email, u.phone
         ORDER BY o.created_at DESC
         LIMIT :limit
-    """), params).mappings().all()
+    """), {"st": status_filter or None, "vietqr_paid": vietqr_paid, "limit": limit}).mappings().all()
 
     return {"count": len(rows), "orders": rows}
 
@@ -359,6 +362,7 @@ def change_order_status(db, order_id, new_status, customer_id=None, actor_id=Non
             "meta": json.dumps({"order_id": order_id, "order_code": order["order_code"]}),
             "order_text": str(order_id),
         })
+        issue_loyalty_vouchers(db, order["user_id"])
 
     db.commit()
     return order
@@ -398,19 +402,21 @@ def admin_update_order_status(
 @router.get("/api/v1/orders/{order_id}/payment")
 def get_order_payment(
     order_id: int,
+    status_only: bool = False,
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     order = db.execute(text("""
-        SELECT order_code, total_amount, payment_status, qr_receiver FROM orders
-        WHERE id = :oid AND user_id = :uid AND payment_method = 'VIETQR' AND status <> 'CANCELLED'
+        SELECT order_code, total_amount, payment_status, paid_at, status, qr_receiver FROM orders
+        WHERE id = :oid AND user_id = :uid AND payment_method = 'VIETQR'
     """), {"oid": order_id, "uid": current_user["user_id"]}).mappings().first()
-    if not order or not order["qr_receiver"]:
+    if not order or not order["qr_receiver"] or (order["status"] == "CANCELLED" and not status_only):
         raise HTTPException(status_code=404, detail="Không tìm thấy thông tin thanh toán của đơn")
-    if order["payment_status"] == "PAID":
-        return {"payment_status": "PAID"}
+    payment_status = {"payment_status": order["payment_status"], "order_status": order["status"], "paid_at": order["paid_at"]}
+    if status_only or order["payment_status"] == "PAID":
+        return payment_status
     return {
-        "payment_status": "UNPAID",
+        **payment_status,
         **payment_details(order["qr_receiver"], order["order_code"], order["total_amount"]),
     }
 
@@ -443,3 +449,44 @@ def confirm_order_payment(
             db.rollback()
             raise HTTPException(status_code=409, detail="Mã giao dịch đã được dùng để đối soát một đơn khác")
     return {"order_id": order_id, "payment_status": "PAID"}
+
+
+@router.post("/api/v1/payments/sepay/webhook")
+def reconcile_sepay_transfer(
+    payload: SepayTransfer,
+    authorization: str = Header(""),
+    db: Session = Depends(get_db),
+):
+    api_key = os.getenv("SEPAY_WEBHOOK_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(status_code=404, detail="Chưa cấu hình đối soát tự động")
+    scheme, _, supplied_key = authorization.partition(" ")
+    if scheme.lower() != "apikey" or not hmac.compare_digest(supplied_key.encode(), api_key.encode()):
+        raise HTTPException(status_code=401, detail="Webhook chưa được xác thực")
+
+    references = {f"ORD-{suffix.upper()}" for suffix in
+                  VIETQR_ORDER_CODE.findall(f"{payload.code or ''} {payload.content}")}
+    if payload.transferType != "in" or payload.gateway.upper() != "BIDV" or len(references) != 1:
+        return {"success": True}
+
+    # An UPDATE locks the same order row used by manual reconciliation and cancellation.
+    try:
+        db.execute(text("""
+            UPDATE orders SET payment_status = 'PAID', paid_at = NOW(),
+                payment_reference = :bank_reference, sepay_transaction_id = :event_id
+            WHERE order_code = :code AND payment_method = 'VIETQR'
+              AND payment_status = 'UNPAID' AND status <> 'CANCELLED'
+              AND qr_receiver ->> 'bank_bin' = '970418'
+              AND qr_receiver ->> 'account_number' = :destination
+              AND total_amount = :amount
+        """), {
+            "code": references.pop(), "destination": payload.subAccount or payload.accountNumber,
+            "amount": payload.transferAmount, "bank_reference": payload.referenceCode, "event_id": payload.id,
+        })
+        db.commit()
+    except IntegrityError as failure:
+        db.rollback()
+        constraint = getattr(getattr(failure.orig, "diag", None), "constraint_name", None)
+        if constraint not in {"orders_qr_reference_unique", "orders_sepay_transaction_unique"}:
+            raise
+    return {"success": True}

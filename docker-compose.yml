@@ -33,6 +33,14 @@ services:
       - VIETQR_BANK_BIN=${VIETQR_BANK_BIN:-}
       - VIETQR_ACCOUNT_NUMBER=${VIETQR_ACCOUNT_NUMBER:-}
       - VIETQR_ACCOUNT_NAME=${VIETQR_ACCOUNT_NAME:-}
+      - SEPAY_WEBHOOK_API_KEY=${SEPAY_WEBHOOK_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-flash-latest}
+      - GEMINI_FALLBACK_MODEL=${GEMINI_FALLBACK_MODEL:-}
+      - CHAT_API_KEY=${CHAT_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - CHAT_API_BASE_URL=${CHAT_API_BASE_URL:-https://api.openai.com/v1}
+      - CHAT_MODEL=${CHAT_MODEL:-gpt-4.1-mini}
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:

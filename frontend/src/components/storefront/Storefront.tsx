@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { useAutoCarousel } from "@/hooks/useAutoCarousel";
 import ProductVisual from "@/components/product/ProductVisual";
 import type { CompatibleItem, SpecGroup, VariantInfo } from "@/components/product/ProductDetailClient";
 
@@ -119,6 +120,7 @@ export function StoreHero({ categories, onCategory, onOpen }: {
   const [featured, setFeatured] = useState<FeaturedPhone[]>([]);
   const [selected, setSelected] = useState(0);
   const phone = featured[selected];
+  const carousel = useAutoCarousel(featured.length, selected, setSelected, 5500);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -141,11 +143,11 @@ export function StoreHero({ categories, onCategory, onOpen }: {
 
   return (
     <>
-      {phone ? <section className="store-featured" aria-labelledby="store-title">
+      {phone ? <section {...carousel.props} className="store-featured" aria-labelledby="store-title">
         <div className="store-featured-main">
           <div className="store-featured-copy">
             <p id="store-title" className="store-featured-label">Điện thoại nổi bật 2026</p>
-            <div aria-live="polite">
+            <div key={phone.id} className="store-slide" aria-live={carousel.rotating ? "off" : "polite"}>
               <h1>{phone.name}</h1>
               <p className="store-featured-summary">{phone.featured_summary}</p>
               <p className="store-featured-price">
@@ -160,10 +162,14 @@ export function StoreHero({ categories, onCategory, onOpen }: {
               }
             }}>Xem sản phẩm <span aria-hidden="true">→</span></a>
           </div>
-          <div className="store-featured-image" key={phone.id}>
+          <div className="store-featured-image store-slide" key={phone.id}>
             <img src={phone.image_url} alt={phone.name} referrerPolicy="no-referrer" />
           </div>
         </div>
+        {featured.length > 1 && <button className="store-rotation store-featured-rotation" type="button"
+          data-rotation-control onClick={carousel.toggle} aria-label={carousel.playing ? "Tạm dừng banner" : "Phát banner"}>
+          <span aria-hidden="true">{carousel.playing ? "Ⅱ" : "▶"}</span>
+        </button>}
         <div className="store-featured-choices" role="group" aria-label="Chọn mẫu máy nổi bật">
           {featured.map((item, index) => <button type="button" key={item.id}
             aria-pressed={index === selected} onClick={() => setSelected(index)}>{item.name}</button>)}
