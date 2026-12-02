@@ -26,7 +26,7 @@ async function forward(request: NextRequest, { params }: { params: Promise<{ pat
       signal: AbortSignal.timeout(path[0] === "chat" ? 30000 : 15000),
     });
     const responseHeaders = new Headers({ "cache-control": "no-store" });
-    for (const name of ["content-type", "www-authenticate"]) {
+    for (const name of ["content-type", "content-disposition", "www-authenticate"]) {
       const value = response.headers.get(name);
       if (value) responseHeaders.set(name, value);
     }

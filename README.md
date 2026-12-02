@@ -64,6 +64,8 @@ Migration danh mục tháng 12/2026 thêm 58 điện thoại và 42 phụ kiện
 
 Trong nhóm điều hướng quản trị, mở **Tổng quan kinh doanh** và chọn khoảng ngày để xem số đơn đặt, số đơn hoàn tất, số sản phẩm đã bán và doanh thu sau giảm giá. Doanh thu được tính theo ngày hoàn tất ở múi giờ Việt Nam. Với đơn cũ thiếu ngày hoàn tất, báo cáo dùng thời điểm ghi nhận tiền COD nếu có, sau đó dùng ngày tạo đơn.
 
+Bấm **Xem báo cáo** để áp dụng khoảng ngày, rồi bấm **Xuất Excel** để tải tệp `.xlsx`. Tệp có bảng tổng quan và chi tiết theo ngày, gồm đơn đặt, đơn hoàn tất, số sản phẩm, giảm giá, doanh thu, chi phí đã ghi và chênh lệch thu – chi.
+
 Dùng **Ghi khoản chi vận hành** để nhập ngày, nội dung, nhóm chi và số tiền như giá vốn, vận chuyển, nhân sự, mặt bằng, marketing và phí nền tảng. Chênh lệch thu–chi sử dụng các khoản chi đã nhập.
 
 PostgreSQL khóa các SKU trong giao dịch đặt hàng, kiểm tra lại số lượng, rồi lưu đơn và trừ tồn cùng lúc. Với SKU cuối cùng, một yêu cầu thành công và yêu cầu còn lại nhận thông báo hết hàng. Hủy đơn đủ điều kiện hoàn tồn một lần. Mở **Sản phẩm & Kho → Lịch sử kho và phiên đặt hàng** để xem số lượng trước/sau và kết quả các yêu cầu đã gửi kể từ khi cập nhật.

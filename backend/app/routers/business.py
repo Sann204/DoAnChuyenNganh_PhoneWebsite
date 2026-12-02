@@ -1,30 +1,29 @@
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.dependencies import require_admin
 from app.schemas import OperatingExpenseInput
+from app.services.revenue_workbook import build_revenue_workbook
 
 router = APIRouter(prefix="/api/v1/admin", tags=["Business and Inventory"], dependencies=[Depends(require_admin)])
 VIETNAM_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
 
-@router.get("/business/summary")
-def business_summary(
-    start: date | None = None,
-    end: date | None = None,
-    db: Session = Depends(get_db),
-):
+def report_period(start: date | None, end: date | None):
     end = end or datetime.now(VIETNAM_TZ).date()
-    start = start or end - timedelta(days=29)
+    start = start or date.fromordinal(max(1, end.toordinal() - 29))
     if start > end or (end - start).days > 365:
         raise HTTPException(status_code=422, detail="Chọn khoảng thời gian từ 1 đến 366 ngày")
-    params = {"start": start, "end": end}
-    days = db.execute(text("""
+    return start, end
+
+
+def daily_business_totals(db: Session, params: dict):
+    return db.execute(text("""
         WITH dates AS (
             SELECT CAST(day AS date) AS day
             FROM generate_series(CAST(:start AS date), CAST(:end AS date), interval '1 day') AS day
@@ -64,6 +63,17 @@ def business_summary(
         LEFT JOIN expenses_by_day e ON e.day = d.day
         ORDER BY d.day
     """), params).mappings().all()
+
+
+@router.get("/business/summary")
+def business_summary(
+    start: date | None = None,
+    end: date | None = None,
+    db: Session = Depends(get_db),
+):
+    start, end = report_period(start, end)
+    params = {"start": start, "end": end}
+    days = daily_business_totals(db, params)
     categories = db.execute(text("""
         SELECT category, SUM(amount) AS total
         FROM operating_expenses WHERE expense_date BETWEEN :start AND :end
@@ -78,6 +88,22 @@ def business_summary(
                for field in ("placed_orders", "completed_orders", "revenue", "discounts", "units", "expenses")}
     return {"start": start, "end": end, "summary": summary, "daily": days,
             "expense_categories": categories, "recent_expenses": expenses}
+
+
+@router.get("/business/export")
+def export_business_revenue(
+    start: date | None = None,
+    end: date | None = None,
+    db: Session = Depends(get_db),
+):
+    start, end = report_period(start, end)
+    daily = daily_business_totals(db, {"start": start, "end": end})
+    filename = f"bao-cao-doanh-thu_{start}_{end}.xlsx"
+    return Response(
+        build_revenue_workbook(start, end, daily),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"},
+    )
 
 
 @router.post("/business/expenses", status_code=201)

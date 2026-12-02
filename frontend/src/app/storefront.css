@@ -320,6 +320,8 @@
 .business-heading input, .business-expense-form input, .business-expense-form select { min-height: 39px; border: 1px solid #c9d8d0; border-radius: 7px; background: #fff; font-size: 1rem; padding: 6px 9px; min-width: 0; }
 .business-heading button, .business-expense-form button { border-radius: 7px; min-height: 39px; padding: 7px 11px; background: #086249; color: white; font-size: .875rem; font-weight: 750; }
 .business-heading button:disabled, .business-expense-form button:disabled { opacity: .55; }
+.business-heading button.business-export { border: 1px solid #b9d6c8; background: #eaf5ef; color: #085b42; }
+.business-heading .business-range-help { flex-basis: 100%; margin-top: -4px; font-size: .825rem; }
 .business-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 .business-metrics > div, .business-card { background: white; border: 1px solid #dbe5df; border-radius: 12px; padding: clamp(12px, 2.4vw, 20px); min-width: 0; }
 .business-metrics span, .business-metrics small { display: block; color: #52685c; font-size: .875rem; }
@@ -345,4 +347,10 @@
 .business-table th, .business-table td { border-bottom: 1px solid #e1ebe5; padding: 7px 8px; vertical-align: top; }
 .business-table th { background: #f3f8f5; color: #405c4d; font-weight: 750; }
 .business-table button { color: #085b42; font-weight: 700; text-decoration: underline; }
+.business-report-scroll { margin-top: 12px; max-height: 300px; overflow: auto; }
+.business-report-table { min-width: 690px; font-variant-numeric: tabular-nums; }
+.business-report-table thead th { position: sticky; top: 0; }
+.business-report-table td, .business-report-table th { white-space: nowrap; }
+.business-report-table td:not(:first-child), .business-report-table th:not(:first-child) { text-align: right; }
+.business-report-table tfoot { font-weight: 750; background: #f3f8f5; }
 @media (max-width: 700px) { .business-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; } }

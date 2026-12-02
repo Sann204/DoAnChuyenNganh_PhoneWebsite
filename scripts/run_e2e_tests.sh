@@ -6,11 +6,15 @@ import base64
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from io import BytesIO
 from threading import Barrier
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
+from xml.etree import ElementTree
+from zipfile import ZipFile
 from zoneinfo import ZoneInfo
 
 API = os.environ.get("API_URL", "http://127.0.0.1:8000").rstrip("/") + "/api/v1"
@@ -399,6 +403,49 @@ assert after["summary"]["expenses"] - before["summary"]["expenses"] == 72000
 assert after["summary"]["revenue"] == before["summary"]["revenue"]
 assert any(expense["id"] == saved["id"] and expense["amount"] == 72000 for expense in after["recent_expenses"])
 print("PASS · Dashboard lấy doanh thu từ đơn hoàn tất và tổng hợp chi phí đã nhập theo ngày")
+
+export_url = "/admin/business/export"
+request("GET", export_url + days, 401)
+request("GET", export_url + days, 403, token=token)
+request("GET", export_url + "?start=2025-02-02&end=2025-02-01", 422, token=admin)
+request("GET", export_url + "?start=2024-01-01&end=2025-01-01", 422, token=admin)
+
+
+def read_export(query, report):
+    req = Request(API + export_url + query, headers={"Authorization": f"Bearer {admin}"})
+    with urlopen(req, timeout=20) as response:
+        assert response.headers.get_content_type() == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        assert response.headers["Content-Disposition"] == f'attachment; filename="bao-cao-doanh-thu_{report["start"]}_{report["end"]}.xlsx"'
+        assert response.headers["Cache-Control"] == "no-store"
+        content = response.read()
+    with ZipFile(BytesIO(content)) as file:
+        book = ElementTree.fromstring(file.read("xl/workbook.xml"))
+        assert [entry.attrib["name"] for entry in book.findall(".//{*}sheet")] == ["Tổng quan", "Theo ngày"]
+        overview = ElementTree.fromstring(file.read("xl/worksheets/sheet1.xml"))
+        daily = ElementTree.fromstring(file.read("xl/worksheets/sheet2.xml"))
+    return overview, daily
+
+
+def cell_value(sheet, address):
+    cell = sheet.find(f'.//{{*}}c[@r="{address}"]/{{*}}v')
+    assert cell is not None and cell.text is not None, address
+    return Decimal(cell.text)
+
+
+overview, daily = read_export(days, after)
+fields = ("placed_orders", "completed_orders", "units", "discounts", "revenue", "expenses")
+for row, entry in enumerate(after["daily"], 6):
+    assert cell_value(daily, f"A{row}") == (date.fromisoformat(entry["day"]) - date(1899, 12, 30)).days
+    for column, field in zip("BCDEFG", fields):
+        assert cell_value(daily, f"{column}{row}") == Decimal(str(entry[field]))
+assert overview.find('.//{*}c[@r="B11"]/{*}f') is not None
+for row, field in enumerate(fields, 7):
+    assert cell_value(overview, f"B{row}") == Decimal(str(after["summary"][field]))
+assert cell_value(overview, "B13") == Decimal(str(after["summary"]["revenue"] - after["summary"]["expenses"]))
+empty_query = "?start=2000-01-01&end=2000-01-01"
+empty_overview, empty_daily = read_export(empty_query, request("GET", "/admin/business/summary" + empty_query, token=admin))
+assert cell_value(empty_overview, "B11") == cell_value(empty_daily, "F6") == 0
+print("PASS · Excel theo kỳ, số liệu khớp báo cáo, kỳ trống và phân quyền tải")
 
 bulk_url = "/admin/vouchers/bulk"
 bulk_terms = {name: value for name, value in grant.items() if name != "user_id"}

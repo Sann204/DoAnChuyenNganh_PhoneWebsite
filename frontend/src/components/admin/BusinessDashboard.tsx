@@ -15,6 +15,7 @@ type Report = { start: string; end: string; summary: Totals; daily: Day[]; recen
 
 const formatMoney = (value: number) => new Intl.NumberFormat("vi-VN", { style: "currency", currency: "VND" }).format(Number(value));
 const dateShort = (value: string) => value.slice(5).split("-").reverse().join("/");
+const dateFull = (value: string) => value.split("-").reverse().join("/");
 const today = () => new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Ho_Chi_Minh" }).format(new Date());
 const blankExpense = () => ({ expense_date: today(), title: "", category: "OTHER" as ExpenseCategory, amount: "" });
 
@@ -39,6 +40,8 @@ export default function BusinessDashboard({ token }: { token: string }) {
   const [data, setData] = useState<Report | null>(null);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState("");
   const [form, setForm] = useState(blankExpense);
   const [editing, setEditing] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
@@ -48,6 +51,7 @@ export default function BusinessDashboard({ token }: { token: string }) {
   const load = useCallback(async (signal?: AbortSignal) => {
     setBusy(true);
     setError("");
+    setExportError("");
     try {
       const query = new URLSearchParams();
       if (range.start && range.end) {
@@ -74,6 +78,36 @@ export default function BusinessDashboard({ token }: { token: string }) {
     void load(controller.signal);
     return () => controller.abort();
   }, [load]);
+
+  const rangeChanged = !!data && (selectedRange.start !== data.start || selectedRange.end !== data.end);
+  const canExport = !!data && !busy && !rangeChanged && !error;
+  const exportReport = async () => {
+    if (!data || !canExport || exporting) return;
+    setExporting(true);
+    setExportError("");
+    try {
+      const query = new URLSearchParams({ start: data.start, end: data.end });
+      const response = await fetch(`${API_BASE_URL}/api/v1/admin/business/export?${query}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!response.ok) {
+        const failure = await response.json().catch(() => null);
+        throw new Error(typeof failure?.detail === "string" ? failure.detail : "Không thể xuất báo cáo Excel.");
+      }
+      const file = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = file;
+      link.download = `bao-cao-doanh-thu_${data.start}_${data.end}.xlsx`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(file), 5000);
+    } catch (failure) {
+      setExportError(failure instanceof Error ? failure.message : "Không thể xuất báo cáo Excel.");
+    } finally {
+      setExporting(false);
+    }
+  };
 
   const saveExpense = async (event: FormEvent) => {
     event.preventDefault();
@@ -115,11 +149,17 @@ export default function BusinessDashboard({ token }: { token: string }) {
           <label>Từ ngày<input type="date" required value={selectedRange.start} onChange={(event) => setSelectedRange({ ...selectedRange, start: event.target.value })} /></label>
           <label>Đến ngày<input type="date" required min={selectedRange.start || undefined} value={selectedRange.end} onChange={(event) => setSelectedRange({ ...selectedRange, end: event.target.value })} /></label>
           <button type="submit" disabled={busy}>Xem báo cáo</button>
+          <button type="button" className="business-export" disabled={!canExport || exporting} onClick={exportReport}
+            aria-describedby={rangeChanged ? "business-apply-range" : undefined}>
+            {exporting ? "Đang xuất…" : "Xuất Excel"}
+          </button>
         </form>
+        {rangeChanged && <p id="business-apply-range" className="business-range-help">Bấm Xem báo cáo để áp dụng khoảng ngày mới.</p>}
       </header>
       {error && <p role="alert" className="rounded-lg bg-rose-50 p-3 text-rose-800">{error}</p>}
+      {exportError && <p role="alert" className="rounded-lg bg-rose-50 p-3 text-rose-800">{exportError}</p>}
       {busy && <p role="status">Đang tải báo cáo…</p>}
-      {summary && <>
+      {data && summary && <>
         <div className="business-metrics">
           <div><span>Sản phẩm đã bán</span><strong>{summary.units}</strong><small>{summary.completed_orders} đơn hoàn tất</small></div>
           <div><span>Doanh thu</span><strong>{formatMoney(summary.revenue)}</strong><small>Đã trừ {formatMoney(summary.discounts)} giảm giá</small></div>
@@ -142,6 +182,32 @@ export default function BusinessDashboard({ token }: { token: string }) {
               </div>;
             })}
           </div> : <p className="business-empty">Chưa phát sinh doanh thu hoặc chi phí trong khoảng đã chọn.</p>}
+        </section>
+        <section className="business-card" aria-labelledby="business-daily-report">
+          <div className="business-chart-heading">
+            <h2 id="business-daily-report">Báo cáo doanh thu theo ngày</h2>
+            <span>{dateFull(data.start)} – {dateFull(data.end)}</span>
+          </div>
+          <div className="business-report-scroll" tabIndex={0} role="region" aria-labelledby="business-daily-report">
+            <table className="business-table business-report-table">
+              <thead><tr>
+                <th scope="col">Ngày</th><th scope="col">Đơn hoàn tất</th><th scope="col">Sản phẩm đã bán</th>
+                <th scope="col">Giảm giá</th><th scope="col">Doanh thu sau giảm giá</th><th scope="col">Chi phí đã ghi</th>
+                <th scope="col">Chênh lệch thu – chi</th>
+              </tr></thead>
+              <tbody>{[...data.daily].reverse().map((day) => <tr key={day.day}>
+                <td><time dateTime={day.day}>{dateFull(day.day)}</time></td>
+                <td>{day.completed_orders}</td><td>{day.units}</td><td>{formatMoney(day.discounts)}</td>
+                <td className="font-semibold">{formatMoney(day.revenue)}</td><td>{formatMoney(day.expenses)}</td>
+                <td>{formatMoney(Number(day.revenue) - Number(day.expenses))}</td>
+              </tr>)}</tbody>
+              <tfoot><tr>
+                <th scope="row">Tổng kỳ</th><td>{summary.completed_orders}</td><td>{summary.units}</td>
+                <td>{formatMoney(summary.discounts)}</td><td>{formatMoney(summary.revenue)}</td>
+                <td>{formatMoney(summary.expenses)}</td><td>{formatMoney(Number(summary.revenue) - Number(summary.expenses))}</td>
+              </tr></tfoot>
+            </table>
+          </div>
         </section>
       </>}
       <section className="business-card">
