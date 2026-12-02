@@ -1,0 +1,64 @@
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: phone_store_postgres
+    restart: always
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: phone_store_db
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database:/docker-entrypoint-initdb.d
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d phone_store_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: phone_store_backend
+    restart: always
+    environment:
+      - DATABASE_URL=postgresql+psycopg2://postgres:password@postgres:5432/phone_store_db
+      - JWT_SECRET=${JWT_SECRET:-}
+      - ENABLE_DEMO_ACCOUNTS=${ENABLE_DEMO_ACCOUNTS:-true}
+      - VIETQR_BANK_BIN=${VIETQR_BANK_BIN:-}
+      - VIETQR_ACCOUNT_NUMBER=${VIETQR_ACCOUNT_NUMBER:-}
+      - VIETQR_ACCOUNT_NAME=${VIETQR_ACCOUNT_NAME:-}
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - app-network
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: phone_store_frontend
+    restart: always
+    environment:
+      - API_INTERNAL_URL=http://backend:8000
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - backend
+    networks:
+      - app-network
+
+volumes:
+  postgres_data:
+
+networks:
+  app-network:
+    driver: bridge
