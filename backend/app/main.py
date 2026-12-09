@@ -11,7 +11,7 @@ from app.migrations import apply_migrations
 from app.dependencies import get_current_user, get_optional_user, require_admin
 from app.schemas import BehaviorEventCreate, SessionMergeRequest
 from app.services.hybrid_engine import rec_engine, EVENT_WEIGHTS
-from app.routers import products, compatibility, orders, admin_dashboard, auth, business, shopping_chat, vouchers
+from app.routers import products, compatibility, orders, admin_dashboard, auth, business, shopping_chat, vouchers, reviews
 
 
 @asynccontextmanager
@@ -144,6 +144,22 @@ def get_my_recommendations(
     return {**response, "recommendations": response["recommendations"][:top_k]}
 
 
+@app.get("/api/v1/search/suggestions", tags=["AI Behavior & Recommendations"])
+def get_search_suggestions(
+    q: str = Query("", max_length=100),
+    session_id: str | None = Query(None, max_length=100),
+    limit: int = Query(6, ge=1, le=12),
+    current_user: dict | None = Depends(get_optional_user),
+):
+    user_id = current_user["user_id"] if current_user else None
+    return rec_engine.suggest_search(
+        query_text=q,
+        user_id=user_id,
+        session_id=session_id,
+        limit=limit,
+    )
+
+
 @app.post("/api/v1/admin/ai/retrain", tags=["AI Behavior & Recommendations"])
 def trigger_model_retrain(
     background_tasks: BackgroundTasks,
@@ -169,3 +185,4 @@ app.include_router(admin_dashboard.router)
 app.include_router(business.router)
 app.include_router(vouchers.router)
 app.include_router(shopping_chat.router)
+app.include_router(reviews.router)

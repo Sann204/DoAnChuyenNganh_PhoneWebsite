@@ -83,7 +83,7 @@ export default function ShoppingChat({ onOpenProduct, hidden }: {
   if (hidden) return null;
   return (
     <div className="store-chat">
-      {open && <section role="dialog" id="store-chat-panel" aria-labelledby="store-chat-title" className="store-chat-panel"
+      {open && <section role="dialog" id="store-chat-panel" aria-labelledby="store-chat-title" className="store-chat-panel store-glass"
         onKeyDown={(event) => { if (event.key === "Escape") close(); }}>
         <header className="store-chat-header">
           <h2 id="store-chat-title">Tư vấn AI</h2>

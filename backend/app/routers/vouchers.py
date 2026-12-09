@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -48,6 +48,24 @@ def admin_voucher_history(user_id: UUID, db: Session = Depends(get_db)):
         ORDER BY v.issued_at DESC, v.code LIMIT 100
     """), {"uid": str(user_id)}).mappings().all()
     return {"vouchers": rows}
+
+
+@router.get("/admin/vouchers/active", dependencies=[Depends(require_admin)])
+def active_vouchers(offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100),
+                    db: Session = Depends(get_db)):
+    row = db.execute(text("""
+        WITH active AS (
+            SELECT code, user_id, percent, min_subtotal, max_discount, expires_at
+            FROM customer_vouchers WHERE issued_at <= NOW() AND expires_at > NOW() AND redeemed_at IS NULL
+        ), page AS (
+            SELECT v.code, v.percent, v.min_subtotal, v.max_discount, v.expires_at, u.full_name, u.email
+            FROM (SELECT * FROM active ORDER BY expires_at, code LIMIT :limit OFFSET :offset) v
+            JOIN users u ON u.id = v.user_id
+        )
+        SELECT (SELECT COUNT(*) FROM active) AS total,
+               COALESCE(json_agg(page ORDER BY expires_at, code), '[]'::json) AS vouchers FROM page
+    """), {"limit": limit, "offset": offset}).mappings().one()
+    return {**row, "has_more": offset + limit < row["total"]}
 
 
 @router.post("/admin/vouchers", status_code=201)

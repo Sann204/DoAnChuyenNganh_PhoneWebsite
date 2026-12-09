@@ -1,6 +1,6 @@
 # PhoneStore
 
-Cửa hàng điện thoại và phụ kiện dùng Next.js, FastAPI và PostgreSQL. Khách có thể lọc theo hãng, danh mục và giá, so sánh thông số, lưu yêu thích, chọn đúng SKU, áp mã giảm giá, thanh toán COD hoặc VietQR và theo dõi đơn hàng. Ma trận tương thích chọn phụ kiện còn hàng cho từng thiết bị. Bộ gợi ý cá nhân hóa dùng Time-Decay, TF-IDF và TruncatedSVD.
+Cửa hàng điện thoại và phụ kiện dùng Next.js, FastAPI và PostgreSQL. Khách có thể lọc theo hãng, danh mục và giá, so sánh thông số, lưu yêu thích, chọn đúng SKU, đánh giá sao và bình luận sản phẩm, áp mã giảm giá, thanh toán COD hoặc VietQR và theo dõi đơn hàng. Ma trận tương thích chọn phụ kiện còn hàng cho từng thiết bị. Bộ gợi ý cá nhân hóa dùng Time-Decay, TF-IDF và TruncatedSVD.
 
 ## Chạy trên máy
 
@@ -24,7 +24,7 @@ Nút **Dùng tài khoản khách mẫu** trong hộp đăng nhập chỉ xuất 
 
 Trong giỏ hàng, chọn tỉnh/thành phố, nhập xã/phường và địa chỉ chi tiết. Email liên hệ là tùy chọn. Nút **Dùng vị trí hiện tại** xin quyền truy cập vị trí của trình duyệt để gắn tọa độ vào đơn. Thông tin giao hàng được lưu cùng đơn trong PostgreSQL và hiển thị cho khách đặt đơn cùng quản trị viên. [Danh mục tỉnh, thành phố](https://vanban.chinhphu.vn/?classid=1&docid=214409&pageid=27160)
 
-Đơn COD đi qua **Chờ xác nhận → Đã xác nhận → Đang giao → Hoàn tất**. Khách có thể hủy khi đang chờ xác nhận. Quản trị có thể hủy đơn đang xử lý. Hủy thành công hoàn lại tồn kho. Khi đơn hoàn tất, hệ thống ghi nhận sự kiện mua và đồng bộ thiết bị của khách nếu đơn có điện thoại.
+Đơn COD đi qua **Chờ xác nhận → Đã xác nhận → Đang giao → Hoàn tất**. Khi đơn đang chờ xác nhận, khách có thể gửi yêu cầu hủy. Quản trị viên chọn **Chờ duyệt hủy** để duyệt hoặc từ chối. Trong lúc chờ duyệt, đơn vẫn giữ hàng. Quản trị có thể hủy đơn đang xử lý. Hủy thành công hoàn lại tồn kho. Khi đơn hoàn tất, hệ thống ghi nhận sự kiện mua và đồng bộ thiết bị của khách nếu đơn có điện thoại.
 
 ### Giảm giá và thanh toán VietQR
 
@@ -57,6 +57,8 @@ Vào **Quản trị → Quản lý Sản phẩm & Kho → Sửa** và chọn SKU
 Mỗi mô tả hỗ trợ phụ đề bằng dòng bắt đầu với `## `. Các mẫu có bảng cấu hình theo nhóm và liên kết nguồn thông số. Ảnh sử dụng liên kết trực tiếp của các hãng và nhà bán lẻ. Số ảnh phụ thuộc vào tư liệu của từng phiên bản.
 
 Banner và bộ ảnh chi tiết tự chuyển khi khung đang hiển thị. Mỗi khung có nút dừng và phát, các ảnh phóng to được giữ để xem.
+
+Mỗi sản phẩm có mục **Đánh giá & Bình luận** đặt cạnh bảng thông số kỹ thuật: khách hàng đã mua và hoàn tất đơn hàng cho sản phẩm mới có thể gửi đánh giá 1–5 sao kèm nhận xét (hỗ trợ lọc theo số sao, sắp xếp, chỉnh sửa/xóa đánh giá của mình và cập nhật điểm trung bình tự động), trong khi mục **Bình luận & Hỏi đáp** cho phép khách đã đăng nhập đặt câu hỏi và trao đổi tự do. Trong **Quản trị → Đánh giá & Bình luận**, quản trị viên có thể lọc các đánh giá/câu hỏi chưa phản hồi, trả lời chính thức với tư cách cửa hàng hoặc xóa nội dung vi phạm.
 
 Migration danh mục tháng 12/2026 thêm 58 điện thoại và 42 phụ kiện, bao gồm các mẫu mới xuất hiện trên banner. Giá nhập ban đầu là giá tham khảo, tồn kho khởi tạo bằng 0. Vào **Quản lý Sản phẩm & Kho → Sửa** để xác nhận giá và nhập số lượng thực tế trước khi mở bán. Sản phẩm, giá, tồn và ảnh đã có được giữ nguyên khi cập nhật.
 

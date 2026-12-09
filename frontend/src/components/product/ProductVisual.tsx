@@ -32,11 +32,11 @@ export default function ProductVisual({
   if (isRealUrl) {
     return (
       <div
-        className={`relative flex w-full items-center justify-center overflow-hidden rounded-2xl bg-slate-50 ${heightClass}`}
+        className={`store-photo relative flex w-full items-center justify-center overflow-hidden rounded-2xl bg-slate-50 ${heightClass}`}
       >
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
-          src={imageUrl}
+          key={imageUrl} src={imageUrl}
           alt={name} loading={size === "lg" ? "eager" : "lazy"} referrerPolicy="no-referrer" onError={() => setFailedImage(imageUrl)}
           className="h-full w-full object-contain p-4 transition-transform duration-300 group-hover:scale-105"
         />
@@ -78,7 +78,7 @@ export default function ProductVisual({
 
   return (
     <div
-      className={`relative flex w-full items-center justify-center overflow-hidden rounded-2xl bg-gradient-to-br ${gradientBg} ${heightClass} select-none`}
+      className={`store-illustration relative flex w-full items-center justify-center overflow-hidden rounded-2xl bg-gradient-to-br ${gradientBg} ${heightClass} select-none`}
     >
       {/* Subtle decorative glow */}
       <div className="pointer-events-none absolute -right-6 -top-6 h-28 w-28 rounded-full bg-white/60 blur-xl" />

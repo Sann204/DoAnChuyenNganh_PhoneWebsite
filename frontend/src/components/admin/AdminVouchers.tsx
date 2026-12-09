@@ -20,6 +20,78 @@ const fields = [
   { name: "valid_days", label: "Hiệu lực (ngày)", min: 1, max: 365 },
 ] as const;
 
+type ActiveVoucher = Pick<Voucher, "code" | "percent" | "min_subtotal" | "max_discount" | "expires_at"> & {
+  full_name: string; email: string;
+};
+
+function ActiveVouchers({ token, revision }: { token: string; revision: number }) {
+  const pageSize = 5;
+  const [expanded, setExpanded] = useState(false);
+  const [page, setPage] = useState(0);
+  const [refresh, setRefresh] = useState(0);
+  const [loaded, setResult] = useState<{ page: number; vouchers: ActiveVoucher[]; has_more: boolean; total: number } | null>(null);
+  const result = loaded?.page === page ? loaded : null;
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer = 0;
+    setError("");
+    async function load() {
+      try {
+        const response = await fetch(`${API}/api/v1/admin/vouchers/active?offset=${page * pageSize}&limit=${pageSize}`, {
+          headers: { Authorization: `Bearer ${token}` }, signal: controller.signal, cache: "no-store",
+        });
+        if (!response.ok) throw new Error();
+        const data = await response.json();
+        if (controller.signal.aborted) return;
+        if (page > 0 && !data.vouchers.length) { setPage(Math.max(0, Math.ceil(data.total / pageSize) - 1)); return; }
+        setResult({ ...data, page });
+        setError("");
+        const firstExpiry = data.vouchers[0]?.expires_at;
+        const delay = firstExpiry ? Math.max(1000, new Date(firstExpiry).getTime() - Date.now()) : 60000;
+        timer = window.setTimeout(load, Math.min(delay, 60000));
+      } catch {
+        if (!controller.signal.aborted) setError("Không tải được danh sách mã đang có hiệu lực.");
+      }
+    }
+    void load();
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [page, token, revision, refresh]);
+
+  return <section aria-labelledby="active-vouchers" className="rounded-2xl border border-slate-200 bg-white p-5">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <div><h2 id="active-vouchers" className="text-lg font-extrabold">Mã giảm giá đang có hiệu lực</h2>
+        {loaded && <p className="text-sm text-slate-600">{loaded.total} mã có thể sử dụng</p>}</div>
+      <div className="flex flex-wrap items-center gap-3">
+      <button type="button" aria-expanded={expanded} aria-controls="active-voucher-list"
+        className="rounded-lg border border-slate-300 px-3 py-1.5 text-sm font-bold"
+        onClick={() => setExpanded(!expanded)}>{expanded ? "Thu gọn" : "Xem danh sách"}</button>
+      <button type="button" className="text-sm font-semibold text-emerald-800 underline" onClick={() => setRefresh((n) => n + 1)}>Làm mới</button>
+      </div>
+    </div>
+    {error && <p role="alert" className="mt-3 text-sm text-rose-800">{error}</p>}
+    <div id="active-voucher-list" hidden={!expanded}>
+    {!result ? !error && <p role="status" className="mt-3 text-sm">Đang tải mã…</p>
+      : !result.vouchers.length ? <p className="mt-3 text-sm text-slate-600">Hiện chưa có mã giảm giá nào có thể sử dụng.</p>
+      : <div className="mt-3 overflow-x-auto"><table className="w-full min-w-[580px] text-left text-sm">
+        <thead><tr>{["Mã giảm giá", "Khách hàng", "Ưu đãi", "Hết hạn"].map((label) => <th key={label} scope="col" className="p-2">{label}</th>)}</tr></thead>
+        <tbody>{result.vouchers.map((row) => <tr key={row.code} className="border-t border-slate-200">
+          <td className="p-2 font-mono">{row.code}</td>
+          <td className="p-2">{row.full_name}<span className="block text-xs text-slate-600">{row.email}</span></td>
+          <td className="p-2">{row.percent}% · Tối đa {currency.format(row.max_discount)}
+            <span className="block text-xs text-slate-600">Đơn từ {currency.format(row.min_subtotal)}</span></td>
+          <td className="p-2">{date.format(new Date(row.expires_at))}</td>
+        </tr>)}</tbody>
+      </table></div>}
+    {(page > 0 || result?.has_more) && <nav aria-label="Trang mã đang có hiệu lực" className="mt-3 flex items-center gap-3 text-sm">
+      <button type="button" className="underline disabled:opacity-50" disabled={page === 0} onClick={() => setPage(page - 1)}>Trang trước</button>
+      <span aria-live="polite">Trang {page + 1}{result && ` / ${Math.ceil(result.total / pageSize)}`}</span>
+      <button type="button" className="underline disabled:opacity-50" disabled={!result?.has_more} onClick={() => setPage(page + 1)}>Trang sau</button>
+    </nav>}
+    </div>
+  </section>;
+}
+
 export default function AdminVouchers({ token, customers }: { token: string; customers: Customer[] }) {
   const [customerId, setCustomerId] = useState("");
   const customer = customers.find((item) => item.id === customerId);
@@ -86,6 +158,7 @@ export default function AdminVouchers({ token, customers }: { token: string; cus
 
   return (
     <div className="space-y-4">
+      <ActiveVouchers token={token} revision={revision} />
       <section className="rounded-2xl border border-slate-200 bg-white p-5">
         <h2 className="text-xl font-extrabold">Cấp mã giảm giá</h2>
         <form className="mt-4 space-y-4" onSubmit={issue}>
@@ -120,8 +193,8 @@ export default function AdminVouchers({ token, customers }: { token: string; cus
           setLoadingError(""); setRevision((value) => value + 1);
         }}>Tải lại</button></div> : rows === null ? <p className="mt-3 text-sm" role="status">Đang tải…</p> : rows.length === 0
           ? <p className="mt-3 text-sm">Khách hàng này chưa có mã.</p>
-          : <table className="mt-3 w-full min-w-[550px] text-left text-sm">
-            <thead><tr>{["Mã", "Ưu đãi", "Nguồn cấp", "Hết hạn", "Trạng thái"].map((column) => <th className="p-2" key={column}>{column}</th>)}</tr></thead>
+          : <div className="mt-3 max-h-72 overflow-auto" role="region" aria-label="Danh sách mã của khách" tabIndex={0}><table className="w-full min-w-[550px] text-left text-sm">
+            <thead className="sticky top-0 bg-white"><tr>{["Mã", "Ưu đãi", "Nguồn cấp", "Hết hạn", "Trạng thái"].map((column) => <th className="p-2" key={column}>{column}</th>)}</tr></thead>
             <tbody>{rows.map((row) => <tr className="border-t border-slate-200" key={row.code}>
               <td className="p-2 font-mono">{row.code}</td>
               <td className="p-2">{row.percent}% · Tối đa {currency.format(row.max_discount)}</td>
@@ -129,7 +202,7 @@ export default function AdminVouchers({ token, customers }: { token: string; cus
               <td className="p-2">{date.format(new Date(row.expires_at))}</td>
               <td className="p-2">{statusNames[row.status]}{row.order_code && <span className="block text-xs">{row.order_code}</span>}</td>
             </tr>)}</tbody>
-          </table>}
+          </table></div>}
       </section>}
     </div>
   );

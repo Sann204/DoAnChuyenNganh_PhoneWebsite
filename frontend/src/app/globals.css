@@ -2,7 +2,15 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  --admin-green: #086249;
+}
+
 body {
   background-color: #f8fafc;
   color: #0f172a;
+}
+
+html:has(#admin-header nav) {
+  scroll-padding-top: 6.5rem;
 }

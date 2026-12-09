@@ -54,7 +54,7 @@ export function useBehaviorTracker(token?: string | null) {
           keepalive: true,
         });
 
-        if (response.ok && token && ["ADD_TO_CART", "COMPARE", "WISHLIST", "DWELL_30S", "VIEW_DETAIL"].includes(eventType)) {
+        if (response.ok && ["SEARCH", "ADD_TO_CART", "COMPARE", "WISHLIST", "DWELL_30S", "VIEW_DETAIL"].includes(eventType)) {
           window.dispatchEvent(new CustomEvent("ai-recommendations-refresh"));
         }
       } catch (error) {

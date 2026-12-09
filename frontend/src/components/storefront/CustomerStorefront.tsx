@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState, useCallback, useMemo, useRef } from "react";
+import "./product-and-checkout.css";
 
 import ProductDetailClient, {
   VariantInfo,
@@ -9,10 +10,14 @@ import ProductVisual from "@/components/product/ProductVisual";
 import CartCheckout, { type CartItem, type PaymentMethod } from "@/components/storefront/CartCheckout";
 import CustomerProfile, { type CustomerProfileFields } from "@/components/storefront/CustomerProfile";
 import ShoppingChat from "@/components/storefront/ShoppingChat";
-import { variantName } from "@/components/product/variantName";
-import { Catalog, StoreHeader, StoreHero, type ProductItem } from "@/components/storefront/Storefront";
-import { addressFromProfile, deliveryMapUrl, deliveryProvinces, formatShippingAddress, normalizedPhone,
-  shippingDraft, shippingHints, validEmail, validPhone, type ShippingDraft, type ShippingErrors } from "@/lib/shipping";
+import VariantPurchaseDialog, { type PurchaseAction } from "./VariantPurchaseDialog";
+import OrderReturnPanel from "@/components/OrderReturnPanel";
+import { cancellationLabels, orderStatusLabels } from "@/lib/orderStatus";
+import { configurationLabel, variantName } from "@/components/product/variantName";
+import { Catalog, StoreFooter, StoreHeader, StoreHero, type ProductItem } from "@/components/storefront/Storefront";
+import { addressFromProfile, deliveryMapUrl, deliveryProvinces, formatShippingAddress, newPasswordError,
+  normalizedPersonName, normalizedPhone, personNameError, shippingDraft, shippingHints, validEmail, validPhone,
+  type ShippingDraft, type ShippingErrors } from "@/lib/shipping";
 import {
   useBehaviorTracker,
   getOrCreateSessionId,
@@ -20,7 +25,7 @@ import {
 } from "@/hooks/useBehaviorTracker";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "";
-const emailHint = "Nhập email đầy đủ, ví dụ ten@gmail.com.";
+const emailHint = "Nhập email đúng định dạng, ví dụ ten@gmail.com.";
 
 interface CustomerSession extends CustomerProfileFields {
   userId: string | null;
@@ -40,6 +45,9 @@ interface CheckoutQuote {
   subtotal: number;
   discount_amount: number;
   total_amount: number;
+  deposit_amount?: number;
+  payable_amount?: number;
+  remaining_amount?: number;
 }
 
 interface OrderPayment {
@@ -51,29 +59,40 @@ interface OrderPayment {
   account_number: string;
   amount: number;
   qr_image: string;
+  is_preorder?: boolean;
+  total_amount?: number;
+  deposit_amount?: number;
 }
 
 function errorMessage(detail: unknown, fallback: string) {
   if (typeof detail === "string") return detail;
   if (Array.isArray(detail)) {
-    const location = detail[0]?.loc;
+    const first = detail[0];
+    if (typeof first?.msg === "string" && first.msg.startsWith("Value error, ")) {
+      return first.msg.slice("Value error, ".length);
+    }
+    const location = first?.loc;
     const field = Array.isArray(location) ? location[location.length - 1] : "";
     if (field === "phone") return shippingHints.phone;
     if (field === "address") return shippingHints.address;
     if (field === "recipient_name" || field === "full_name") return shippingHints.recipient_name;
     if (field === "promo_code") return "Mã giảm giá chỉ gồm chữ, số và dấu gạch ngang.";
     if (field === "email") return emailHint;
+    if (field === "password" || field === "new_password") {
+      return "Mật khẩu phải từ 8 đến 128 ký tự và không chỉ chứa khoảng trắng.";
+    }
+    if (field === "old_password") return "Vui lòng nhập mật khẩu cũ.";
   }
   return fallback;
 }
 
-export default function CustomerStorefront({ initialView = "STORE" }: { initialView?: "STORE" | "CART" }) {
+export default function CustomerStorefront({ initialView = "STORE" }: { initialView?: "STORE" | "CART" | "BUY_NOW" }) {
   const [customer, setCustomer] = useState<CustomerSession>(
     GUEST_SESSION
   );
   const [activeView, setActiveView] = useState<
-    "STORE" | "DETAIL" | "ORDERS" | "WISHLIST" | "CART"
-  >(initialView);
+    "STORE" | "DETAIL" | "ORDERS" | "WISHLIST" | "CART" | "BUY_NOW"
+  >(initialView === "BUY_NOW" ? "STORE" : initialView);
 
   // Danh mục sản phẩm & Bộ lọc
   const [products, setProducts] = useState<ProductItem[]>([]);
@@ -104,9 +123,13 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
     {}
   );
 
-  // Giỏ hàng, Yêu thích, So sánh, Đơn mua
+  // Giỏ hàng, Thanh toán trực tiếp, Yêu thích, So sánh, Đơn mua
   const [cart, setCart] = useState<CartItem[]>([]);
+  const [buyNowCart, setBuyNowCart] = useState<CartItem[]>([]);
+  const buyNowCartRef = useRef<CartItem[]>([]);
 
+  const [selections, setSelections] = useState<Record<number, number>>({});
+  const [purchaseRequest, setPurchaseRequest] = useState<{ product: ProductItem; action: PurchaseAction } | null>(null);
   const [wishlistIds, setWishlistIds] = useState<number[]>([]);
   const [compareItems, setCompareItems] = useState<ProductItem[]>([]);
   const [compareOpen, setCompareOpen] = useState<boolean>(false);
@@ -135,16 +158,21 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
   const [applyingCode, setApplyingCode] = useState(false);
   const quoteRequest = useRef(0);
 
-  // Modal Đăng nhập / Đăng ký
+  // Modal Đăng nhập / Đăng ký / Quên mật khẩu
   const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
-  const [authMode, setAuthMode] = useState<"LOGIN" | "REGISTER">("LOGIN");
+  const [authMode, setAuthMode] = useState<"LOGIN" | "REGISTER" | "FORGOT">("LOGIN");
   const [loginEmail, setLoginEmail] = useState("");
   const [loginPassword, setLoginPassword] = useState<string>("");
   const [regName, setRegName] = useState<string>("");
   const [regEmail, setRegEmail] = useState<string>("");
   const [regPhone, setRegPhone] = useState<string>("");
   const [regPassword, setRegPassword] = useState<string>("");
+  const [forgotEmail, setForgotEmail] = useState<string>("");
+  const [forgotOldPassword, setForgotOldPassword] = useState<string>("");
+  const [forgotNewPassword, setForgotNewPassword] = useState<string>("");
+  const [forgotConfirmPassword, setForgotConfirmPassword] = useState<string>("");
   const [authError, setAuthError] = useState<string>("");
+  const [authNotice, setAuthNotice] = useState<string>("");
   const [authBusy, setAuthBusy] = useState(false);
   const [demoEmail, setDemoEmail] = useState("");
 
@@ -199,9 +227,13 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
       const savedUser = localStorage.getItem("phone_store_customer_session");
       if (savedUser) {
         const parsed: CustomerSession = JSON.parse(savedUser);
-        setCustomer(parsed);
-        if (parsed.fullName && parsed.userId) {
-          setCheckoutForm(shippingDraft(parsed));
+        if (parsed && typeof parsed === "object" && parsed.token && parsed.userId) {
+          setCustomer(parsed);
+          if (parsed.fullName) {
+            setCheckoutForm(shippingDraft(parsed));
+          }
+        } else {
+          localStorage.removeItem("phone_store_customer_session");
         }
       }
     } catch (e) {
@@ -221,10 +253,14 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
   const updateCustomerSession = useCallback((nextSession: CustomerSession) => {
     setCustomer(nextSession);
     try {
-      localStorage.setItem(
-        "phone_store_customer_session",
-        JSON.stringify(nextSession)
-      );
+      if (nextSession.token && nextSession.userId) {
+        localStorage.setItem(
+          "phone_store_customer_session",
+          JSON.stringify(nextSession)
+        );
+      } else {
+        localStorage.removeItem("phone_store_customer_session");
+      }
     } catch (e) {
       console.warn(e);
     }
@@ -275,24 +311,56 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
     setShippingErrors({});
   };
 
+  const changePassword = async (oldPassword: string, newPassword: string) => {
+    const response = await fetch(`${API_BASE_URL}/api/v1/auth/change-password`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${customer.token}` },
+      body: JSON.stringify({ old_password: oldPassword, new_password: newPassword }),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(errorMessage(data.detail, "Không thể đổi mật khẩu."));
+    showToast("Đã cập nhật mật khẩu mới thành công.");
+  };
+
+  const clearQuote = useCallback(() => {
+    quoteRequest.current++;
+    setQuote(null);
+    setApplyingCode(false);
+    setPromoError("");
+  }, []);
+
+  const updateBuyNowCart = useCallback((nextCart: CartItem[]) => {
+    buyNowCartRef.current = nextCart;
+    setBuyNowCart(nextCart);
+  }, []);
+
+  const leaveBuyNow = useCallback(() => {
+    if (buyNowCartRef.current.length > 0) {
+      updateBuyNowCart([]);
+      checkoutAttempt.current = null;
+      clearQuote();
+      setCheckoutError("");
+      setNeedsCartRefresh(false);
+    }
+  }, [clearQuote, updateBuyNowCart]);
+
   const logout = () => {
     updateCustomerSession(GUEST_SESSION);
     resetTrackingSession();
+    setSilentAiScores({});
     checkoutAttempt.current = null;
     setMyOrders([]);
     setCheckoutForm(shippingDraft());
     setShippingErrors({});
     setProfileOpen(false);
     setPayment(null);
+    updateBuyNowCart([]);
     clearQuote();
+    setCheckoutError("");
+    setNeedsCartRefresh(false);
+    if (window.location.pathname === "/thanh-toan") window.history.replaceState(null, "", "/");
+    if (activeView === "BUY_NOW" || activeView === "ORDERS") setActiveView("STORE");
     showToast("Đã đăng xuất tài khoản.");
-  };
-
-  const clearQuote = () => {
-    quoteRequest.current++;
-    setQuote(null);
-    setApplyingCode(false);
-    setPromoError("");
   };
 
   const saveCart = (nextCart: CartItem[]) => {
@@ -316,7 +384,7 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
       }
       try {
         const res = await fetch(
-          `${API_BASE_URL}/api/v1/recommendations/me?top_k=12&refresh=${forceRefresh}`,
+          `${API_BASE_URL}/api/v1/recommendations/me?top_k=30&refresh=${forceRefresh}`,
           {
             headers: {
               Authorization: `Bearer ${customer.token}`,
@@ -450,7 +518,8 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
   }, [activeView, fetchMyOrders]);
 
   const pendingPaymentId = payment?.payment_status === "UNPAID" ? payment.orderId : null;
-  const hasPendingTransfer = myOrders.some((order) =>
+  const awaitingOrderUpdate = myOrders.some((order) =>
+    order.cancellation_status === "REQUESTED" || ["REQUESTED", "APPROVED", "RECEIVED"].includes(order.return_request?.status) ||
     order.payment_method === "VIETQR" && order.payment_status === "UNPAID" && order.status !== "CANCELLED");
 
   useEffect(() => {
@@ -492,7 +561,7 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
   }, [customer.token, pendingPaymentId, fetchMyOrders, showToast]);
 
   useEffect(() => {
-    if (activeView !== "ORDERS" || !customer.token || !hasPendingTransfer || pendingPaymentId !== null) return;
+    if (activeView !== "ORDERS" || !customer.token || !awaitingOrderUpdate || pendingPaymentId !== null) return;
     const controller = new AbortController();
     const timer = window.setInterval(() => {
       if (!document.hidden) void fetchMyOrders(true, controller.signal);
@@ -501,13 +570,18 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
       controller.abort();
       window.clearInterval(timer);
     };
-  }, [activeView, customer.token, fetchMyOrders, hasPendingTransfer, pendingPaymentId]);
+  }, [activeView, customer.token, fetchMyOrders, awaitingOrderUpdate, pendingPaymentId]);
 
   // Đăng nhập khách hàng
   const signIn = async (demo = false) => {
     setAuthError("");
+    setAuthNotice("");
     if (!demo && !validEmail(loginEmail)) {
       setAuthError(emailHint);
+      return;
+    }
+    if (!demo && !loginPassword) {
+      setAuthError("Vui lòng nhập mật khẩu.");
       return;
     }
     setAuthBusy(true);
@@ -548,8 +622,11 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
         fullName: userObj.full_name,
         email: userObj.email,
         phone: userObj.phone || "",
+        address: userObj.address || "",
         token: d.access_token,
       };
+      setCheckoutForm(shippingDraft({ fullName: nextCustomer.fullName, phone: nextCustomer.phone, address: nextCustomer.address }));
+      setShippingErrors({});
       updateCustomerSession(nextCustomer);
       setAuthModalOpen(false);
       setLoginPassword("");
@@ -565,8 +642,23 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
   const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError("");
+    setAuthNotice("");
+    const nameErr = personNameError(regName);
+    if (nameErr) {
+      setAuthError(nameErr);
+      return;
+    }
     if (!validEmail(regEmail)) {
       setAuthError(emailHint);
+      return;
+    }
+    if (regPhone.trim() && !validPhone(regPhone)) {
+      setAuthError(shippingHints.phone);
+      return;
+    }
+    const pwErr = newPasswordError(regPassword);
+    if (pwErr) {
+      setAuthError(pwErr);
       return;
     }
     setAuthBusy(true);
@@ -576,9 +668,9 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          full_name: regName,
-          email: regEmail.trim(),
-          phone: regPhone || null,
+          full_name: normalizedPersonName(regName),
+          email: regEmail.trim().toLowerCase(),
+          phone: regPhone.trim() ? normalizedPhone(regPhone) : null,
           password: regPassword,
           session_id: sessionId,
         }),
@@ -594,10 +686,16 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
         fullName: userObj.full_name,
         email: userObj.email,
         phone: userObj.phone || "",
+        address: userObj.address || "",
         token: d.access_token,
       };
+      setCheckoutForm(shippingDraft({ fullName: nextCustomer.fullName, phone: nextCustomer.phone, address: nextCustomer.address }));
+      setShippingErrors({});
       updateCustomerSession(nextCustomer);
       setAuthModalOpen(false);
+      setRegName("");
+      setRegEmail("");
+      setRegPhone("");
       setRegPassword("");
       showToast(`Đăng ký tài khoản thành công. Xin chào ${nextCustomer.fullName}!`);
     } catch {
@@ -607,9 +705,71 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
     }
   };
 
+  // Quên mật khẩu bằng mật khẩu cũ
+  const handleForgotSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError("");
+    setAuthNotice("");
+    if (!validEmail(forgotEmail)) {
+      setAuthError(emailHint);
+      return;
+    }
+    if (!forgotOldPassword) {
+      setAuthError("Vui lòng nhập mật khẩu cũ đã sử dụng.");
+      return;
+    }
+    const pwErr = newPasswordError(forgotNewPassword);
+    if (pwErr) {
+      setAuthError(pwErr);
+      return;
+    }
+    if (forgotNewPassword === forgotOldPassword) {
+      setAuthError("Mật khẩu mới phải khác mật khẩu cũ.");
+      return;
+    }
+    if (forgotConfirmPassword !== forgotNewPassword) {
+      setAuthError("Mật khẩu xác nhận không khớp với mật khẩu mới.");
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/v1/auth/forgot-password`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: forgotEmail.trim(),
+          old_password: forgotOldPassword,
+          new_password: forgotNewPassword,
+        }),
+      });
+      const d = await res.json();
+      if (!res.ok) {
+        setAuthError(errorMessage(d.detail, "Không thể đặt lại mật khẩu."));
+        return;
+      }
+      setLoginEmail(forgotEmail.trim());
+      setLoginPassword("");
+      setForgotOldPassword("");
+      setForgotNewPassword("");
+      setForgotConfirmPassword("");
+      setAuthMode("LOGIN");
+      setAuthNotice(d.message || "Đã đặt lại mật khẩu thành công. Vui lòng đăng nhập bằng mật khẩu mới.");
+      showToast("Đã đặt lại mật khẩu thành công!");
+    } catch {
+      setAuthError("Không thể kết nối máy chủ xác thực");
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
   const showStore = () => {
     detailRequest.current?.abort();
-    if (window.location.pathname === "/gio-hang" || new URLSearchParams(window.location.search).has("san-pham")) {
+    leaveBuyNow();
+    if (
+      window.location.pathname === "/gio-hang" ||
+      window.location.pathname === "/thanh-toan" ||
+      new URLSearchParams(window.location.search).has("san-pham")
+    ) {
       window.history.pushState(null, "", "/");
     }
     setActiveView("STORE");
@@ -617,13 +777,14 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
 
   const showCart = () => {
     detailRequest.current?.abort();
+    leaveBuyNow();
     if (window.location.pathname !== "/gio-hang") window.history.pushState(null, "", "/gio-hang");
     setActiveView("CART");
     window.scrollTo(0, 0);
   };
 
   useEffect(() => {
-    if (activeView !== "CART") return;
+    if (activeView !== "CART" && activeView !== "BUY_NOW") return;
     const controller = new AbortController();
     fetch(`${API_BASE_URL}/api/v1/orders/payment-options`, { signal: controller.signal })
       .then((response) => response.ok ? response.json() : null)
@@ -635,7 +796,26 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
     return () => controller.abort();
   }, [activeView]);
 
-  const handleOpenProduct = useCallback(async (id: number, pushUrl = true) => {
+  const handleProductRatingUpdated = useCallback(
+    (productId: number, avgRating: number, reviewCount: number) => {
+      setSelectedProduct((prev) =>
+        prev && prev.id === productId ? { ...prev, avg_rating: avgRating, review_count: reviewCount } : prev
+      );
+      setProducts((prev) =>
+        prev.map((item) =>
+          item.id === productId ? { ...item, avg_rating: avgRating, review_count: reviewCount } : item
+        )
+      );
+      setSavedProducts((prev) =>
+        prev.map((item) =>
+          item.id === productId ? { ...item, avg_rating: avgRating, review_count: reviewCount } : item
+        )
+      );
+    },
+    []
+  );
+
+  const handleOpenProduct = useCallback(async (id: number, pushUrl = true, anchor?: string) => {
     detailRequest.current?.abort();
     const controller = new AbortController();
     detailRequest.current = controller;
@@ -644,22 +824,44 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
       if (!response.ok) throw new Error("Sản phẩm đã ngừng bán hoặc tạm thời không tải được.");
       const data = await response.json();
       if (controller.signal.aborted) return;
+      leaveBuyNow();
       setSelectedProduct({ ...data.product, variants: data.variants, total_stock: data.total_stock, compatibleItems: data.compatible_accessories });
       setActiveView("DETAIL");
-      if (pushUrl) window.history.pushState(null, "", `/?san-pham=${id}`);
-      window.scrollTo({ top: 0, behavior: "instant" });
+      const hash = anchor ? `#${anchor}` : (!pushUrl && window.location.hash ? window.location.hash : "");
+      if (pushUrl) window.history.pushState(null, "", `/?san-pham=${id}${hash}`);
+      const targetId = hash.replace(/^#/, "");
+      if (targetId) {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            document.getElementById(targetId)?.scrollIntoView({ behavior: "smooth" });
+          });
+        });
+      } else {
+        window.scrollTo({ top: 0, behavior: "instant" });
+      }
     } catch (error) {
       if (!controller.signal.aborted) setToastMsg(error instanceof Error ? error.message : "Không thể tải sản phẩm.");
     }
-  }, []);
+  }, [leaveBuyNow]);
 
   useEffect(() => {
     const readLocation = () => {
+      setPurchaseRequest(null);
       if (window.location.pathname === "/gio-hang") {
         detailRequest.current?.abort();
+        leaveBuyNow();
         setActiveView("CART");
         return;
       }
+      if (window.location.pathname === "/thanh-toan") {
+        detailRequest.current?.abort();
+        if (buyNowCartRef.current.length > 0) {
+          setActiveView("BUY_NOW");
+          return;
+        }
+        window.history.replaceState(null, "", "/");
+      }
+      leaveBuyNow();
       const id = Number(new URLSearchParams(window.location.search).get("san-pham"));
       if (Number.isSafeInteger(id) && id > 0) {
         void handleOpenProduct(id, false);
@@ -674,7 +876,7 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
       window.removeEventListener("popstate", readLocation);
       detailRequest.current?.abort();
     };
-  }, [handleOpenProduct]);
+  }, [handleOpenProduct, leaveBuyNow]);
 
   const chooseCategory = (kind: "" | "PHONE" | "ACCESSORY", category: number | null = null) => {
     showStore();
@@ -693,8 +895,8 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
     if (query.trim()) void trackEvent("SEARCH", null, { keyword: query.trim() });
   };
 
-  const handleAddToCart = async (
-    productId: number, variant?: VariantInfo, quantity = 1, openDrawer = false
+  const resolveProductVariant = async (
+    productId: number, variant?: VariantInfo, allowOutOfStock = false
   ) => {
     let product = [selectedProduct, ...products, ...savedProducts].find((item) => item?.id === productId);
     if (!product) {
@@ -706,25 +908,47 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
         }
       } catch {
         showToast("Không thể tải phiên bản sản phẩm.");
+        return null;
       }
     }
-    const picked = variant ?? product?.variants?.find((item) => item.stock_quantity > 0);
-    if (!product || !picked || picked.stock_quantity < 1) {
+    const picked = variant
+      ?? product?.variants?.find((item) => item.stock_quantity > 0)
+      ?? (allowOutOfStock ? product?.variants?.[0] : undefined);
+    if (!product || !picked || (!allowOutOfStock && picked.stock_quantity < 1)) {
       showToast("Phiên bản này hiện hết hàng.");
-      return false;
+      return null;
     }
+    const isPreorder = picked.stock_quantity < 1;
+    const maximum = isPreorder ? 20 : Math.min(20, picked.stock_quantity);
+    return { product, picked, maximum, isPreorder };
+  };
+
+  const buildCartLine = (
+    product: Pick<ProductItem, "name" | "product_type" | "brand_name">,
+    productId: number,
+    picked: VariantInfo,
+    quantity: number,
+    maxStock: number,
+    isPreorder = false
+  ): CartItem => ({
+    variantId: picked.id, productId, productName: variantName(product.name, picked.storage_gb), productType: product.product_type,
+    brandName: product.brand_name, sku: picked.sku, color: picked.color, ramGb: picked.ram_gb, storageGb: picked.storage_gb,
+    unitPrice: Number(picked.price), quantity, maxStock, imageUrl: picked.image_url, isPreorder,
+  });
+
+  const handleAddToCart = async (
+    productId: number, variant?: VariantInfo, quantity = 1, openDrawer = false
+  ) => {
+    const resolved = await resolveProductVariant(productId, variant);
+    if (!resolved) return false;
+    const { product, picked, maximum } = resolved;
     const existing = cart.find((item) => item.variantId === picked.id);
-    const maximum = Math.min(20, picked.stock_quantity);
     const nextQuantity = (existing?.quantity ?? 0) + quantity;
     if (nextQuantity > maximum) {
       showToast(`Bạn có thể đặt tối đa ${maximum} sản phẩm cho phiên bản này.`);
       return false;
     }
-    const item: CartItem = {
-      variantId: picked.id, productId, productName: variantName(product.name, picked.storage_gb), productType: product.product_type,
-      brandName: product.brand_name, sku: picked.sku, color: picked.color, storageGb: picked.storage_gb,
-      unitPrice: Number(picked.price), quantity: nextQuantity, maxStock: maximum, imageUrl: picked.image_url,
-    };
+    const item = buildCartLine(product, productId, picked, nextQuantity, maximum);
     saveCart(existing ? cart.map((line) => line.variantId === picked.id ? item : line) : [...cart, item]);
     setCheckoutError("");
     void trackEvent("ADD_TO_CART", productId, { variant_id: picked.id, quantity });
@@ -733,7 +957,67 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
     return true;
   };
 
-  const handleUpdateCartQty = (variantId: number, delta: number) => {
+  const handleBuyNow = async (
+    productId: number, variant?: VariantInfo, quantity = 1
+  ) => {
+    const resolved = await resolveProductVariant(productId, variant, true);
+    if (!resolved) return false;
+    const { product, picked, maximum, isPreorder } = resolved;
+    const nextQuantity = Math.max(1, Math.min(maximum, quantity));
+    checkoutAttempt.current = null;
+    clearQuote();
+    setCheckoutError("");
+    setNeedsCartRefresh(false);
+    updateBuyNowCart([buildCartLine(product, productId, picked, nextQuantity, maximum, isPreorder)]);
+    detailRequest.current?.abort();
+    if (window.location.pathname !== "/thanh-toan") window.history.pushState(null, "", "/thanh-toan");
+    setActiveView("BUY_NOW");
+    window.scrollTo(0, 0);
+    return true;
+  };
+
+  const rememberVariant = (productId: number, variant: VariantInfo) => {
+    setSelections((current) => ({ ...current, [productId]: variant.id }));
+  };
+
+  const openProductVariant = (productId: number, variantId?: number) => {
+    if (variantId !== undefined) setSelections((current) => ({ ...current, [productId]: variantId }));
+    void handleOpenProduct(productId);
+  };
+
+  const startPurchase = (product: ProductItem, action: PurchaseAction, selected?: VariantInfo) => {
+    if (!selected && (product.variants?.length ?? 0) > 1) {
+      setPurchaseRequest({ product, action });
+      return;
+    }
+    const variant = selected ?? product.variants?.[0];
+    if (!variant) return;
+    if (action === "cart") void handleAddToCart(product.id, variant);
+    else void handleBuyNow(product.id, variant);
+  };
+
+  const isBuyNowView = activeView === "BUY_NOW";
+  const checkoutCart = isBuyNowView ? buyNowCart : cart;
+  const totalCheckoutAmount = checkoutCart.reduce(
+    (acc, item) => acc + item.unitPrice * item.quantity,
+    0
+  );
+  const isPreorderSession = isBuyNowView && checkoutCart.some((item) => item.isPreorder);
+  const fullCheckoutTotal = Number(quote?.total_amount ?? totalCheckoutAmount);
+  const payableCheckoutTotal = isPreorderSession
+    ? Number(quote?.payable_amount ?? Math.round(fullCheckoutTotal * 0.1))
+    : fullCheckoutTotal;
+
+  const handleUpdateCheckoutQty = (variantId: number, delta: number) => {
+    if (isBuyNowView) {
+      updateBuyNowCart(buyNowCart.map((line) => line.variantId === variantId
+        ? { ...line, quantity: Math.max(1, Math.min(line.maxStock, line.quantity + delta)) }
+        : line));
+      clearQuote();
+      setCheckoutError("");
+      setNeedsCartRefresh(false);
+      return;
+    }
     saveCart(cart.map((line) => line.variantId === variantId
       ? { ...line, quantity: Math.min(line.maxStock, line.quantity + delta) }
       : line).filter((line) => line.quantity > 0));
@@ -742,8 +1026,10 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
 
   const refreshCart = async () => {
     setCartRefreshing(true);
+    const refreshingBuyNow = activeView === "BUY_NOW";
+    const sourceItems = refreshingBuyNow ? buyNowCart : cart;
     try {
-      const productIds = Array.from(new Set(cart.map((item) => item.productId)));
+      const productIds = Array.from(new Set(sourceItems.map((item) => item.productId)));
       const results = await Promise.all(productIds.map(async (id) => {
         const response = await fetch(`${API_BASE_URL}/api/v1/products/${id}`);
         if (response.status === 404) return [id, []] as const;
@@ -752,23 +1038,36 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
         return [id, data.variants as VariantInfo[]] as const;
       }));
       const byProduct = new Map<number, readonly VariantInfo[]>(results);
-      const current = cart.flatMap((item) => {
+      const current = sourceItems.flatMap((item) => {
         const variant = byProduct.get(item.productId)?.find((entry) => entry.id === item.variantId);
-        if (!variant || variant.stock_quantity < 1) return [];
+        if (!variant) return [];
+        if (variant.stock_quantity < 1) {
+          if (!refreshingBuyNow) return [];
+          const maxStock = 20;
+          return [{ ...item, quantity: Math.min(item.quantity, maxStock), maxStock, unitPrice: Number(variant.price), imageUrl: variant.image_url, isPreorder: true }];
+        }
         const maxStock = Math.min(variant.stock_quantity, 20);
-        return [{ ...item, quantity: Math.min(item.quantity, maxStock), maxStock, unitPrice: Number(variant.price), imageUrl: variant.image_url }];
+        return [{ ...item, quantity: Math.min(item.quantity, maxStock), maxStock, unitPrice: Number(variant.price), imageUrl: variant.image_url, isPreorder: false }];
       });
-      saveCart(current);
+      if (refreshingBuyNow) {
+        updateBuyNowCart(current);
+        clearQuote();
+        setNeedsCartRefresh(false);
+      } else {
+        saveCart(current);
+      }
       setCheckoutError("");
-      showToast("Đã cập nhật giá và số lượng còn hàng trong giỏ.");
+      showToast(refreshingBuyNow
+        ? "Đã cập nhật giá và số lượng còn hàng của sản phẩm."
+        : "Đã cập nhật giá và số lượng còn hàng trong giỏ.");
     } catch {
-      setCheckoutError("Không thể cập nhật giỏ. Vui lòng thử lại.");
+      setCheckoutError("Không thể cập nhật thông tin sản phẩm. Vui lòng thử lại.");
     } finally {
       setCartRefreshing(false);
     }
   };
 
-  const checkoutItems = () => cart.map((item) => ({
+  const checkoutItems = () => checkoutCart.map((item) => ({
     variant_id: item.variantId, quantity: item.quantity, expected_unit_price: item.unitPrice,
   }));
 
@@ -780,7 +1079,11 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
     try {
       const response = await fetch(`${API_BASE_URL}/api/v1/orders/quote`, {
         method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${customer.token}` },
-        body: JSON.stringify({ items: checkoutItems(), promo_code: code }),
+        body: JSON.stringify({
+          items: checkoutItems(),
+          promo_code: code,
+          is_preorder: isBuyNowView && checkoutCart.some((item) => item.isPreorder),
+        }),
       });
       const data = await response.json();
       if (requestId !== quoteRequest.current) return false;
@@ -829,18 +1132,21 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
       setAuthModalOpen(true);
       return;
     }
-    if (cart.length === 0 || checkoutInFlight.current || cartRefreshing || applyingCode) return;
+    const submittingBuyNow = activeView === "BUY_NOW";
+    const submittingPreorder = submittingBuyNow && checkoutCart.some((item) => item.isPreorder);
+    if (checkoutCart.length === 0 || checkoutInFlight.current || cartRefreshing || applyingCode) return;
     const errors: ShippingErrors = {};
     const { recipient_name, phone, email, province, ward, address, location } = checkoutForm;
     const delivery = {
-      recipient_name: recipient_name.trim(),
+      recipient_name: normalizedPersonName(recipient_name),
       phone: normalizedPhone(phone),
       email: email.trim(),
       province,
       ward: ward.trim(),
       address: address.trim(),
     };
-    if (delivery.recipient_name.length < 2 || delivery.recipient_name.length > 100) errors.recipient_name = shippingHints.recipient_name;
+    const recipientErr = personNameError(recipient_name);
+    if (recipientErr) errors.recipient_name = recipientErr;
     if (!validPhone(phone)) errors.phone = shippingHints.phone;
     if (delivery.email && (!validEmail(delivery.email) || delivery.email.length > 150)) errors.email = shippingHints.email;
     if (!deliveryProvinces.includes(province)) errors.province = shippingHints.province;
@@ -862,8 +1168,9 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
       shipping_address: { ...delivery, email: delivery.email || null, location },
       payment_method: method,
       promo_code: quote?.promo_code ?? null,
-      expected_total: Number((Number(quote?.total_amount ?? totalCartAmount)).toFixed(2)),
+      expected_total: Number(payableCheckoutTotal.toFixed(2)),
       items: checkoutItems(),
+      is_preorder: submittingPreorder,
     });
     if (checkoutAttempt.current?.body !== body) checkoutAttempt.current = { body, key: crypto.randomUUID() };
 
@@ -899,14 +1206,22 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
         return;
       }
       checkoutAttempt.current = null;
-      saveCart([]);
+      if (submittingBuyNow) {
+        updateBuyNowCart([]);
+        clearQuote();
+        setNeedsCartRefresh(false);
+      } else {
+        saveCart([]);
+      }
       setCheckoutForm((current) => ({ ...current, location: null }));
       setMethod("COD");
       showStore();
       setActiveView("ORDERS");
       void fetchMyOrders();
       reloadCatalog();
-      showToast(`Đặt hàng thành công. Mã đơn ${data.order_code}.`);
+      showToast(submittingPreorder
+        ? `Đặt trước thành công. Mã đơn ${data.order_code}.`
+        : `Đặt hàng thành công. Mã đơn ${data.order_code}.`);
       if (method === "VIETQR") void showOrderPayment(data.order_id);
     } catch {
       setCheckoutError("Mất kết nối. Bạn có thể bấm đặt lại để kiểm tra đơn.");
@@ -924,12 +1239,12 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
         method: "POST", headers: { Authorization: `Bearer ${customer.token}` },
       });
       const data = await response.json();
-      if (!response.ok) throw new Error(errorMessage(data.detail, "Không thể hủy đơn hàng."));
-      void fetchMyOrders();
-      reloadCatalog();
-      showToast("Đã hủy đơn hàng.");
+      if (!response.ok) throw new Error(errorMessage(data.detail, "Không thể gửi yêu cầu hủy."));
+      setMyOrders((orders) => orders.map((order) => order.id === orderId ? { ...order, cancellation_status: data.cancellation_status } : order));
+      void fetchMyOrders(true);
+      showToast("Đã gửi yêu cầu hủy. Cửa hàng sẽ xét duyệt.");
     } catch (error) {
-      setOrdersError(error instanceof Error ? error.message : "Không thể hủy đơn hàng.");
+      setOrdersError(error instanceof Error ? error.message : "Không thể gửi yêu cầu hủy.");
     } finally {
       setCancellingOrder(null);
     }
@@ -965,22 +1280,22 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
     }).format(price);
 
   const totalCartItems = cart.reduce((acc, c) => acc + c.quantity, 0);
-  const totalCartAmount = cart.reduce(
-    (acc, c) => acc + c.unitPrice * c.quantity,
-    0
-  );
 
   return (
     <div className="storefront">
       <StoreHeader
         keyword={keyword}
+        token={customer.token}
         customer={customer}
         cartCount={totalCartItems}
         wishlistCount={wishlistIds.length}
         compareCount={compareItems.length}
         filterType={filterType}
+        activeCategoryId={filterCategoryId}
+        categories={categories}
         onHome={() => { showStore(); setFilterType(""); setFilterBrandId(null); setFilterCategoryId(null); setPrice(""); setKeyword(""); setPage(0); window.scrollTo(0, 0); }}
         onSearch={handleSearch}
+        onOpenProduct={openProductVariant}
         onCategory={chooseCategory}
         onCart={showCart}
         onWishlist={() => { showStore(); setActiveView("WISHLIST"); }}
@@ -993,7 +1308,7 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
         {activeView === "STORE" && (
           <div className="store-shell">
             {!keyword && !filterType && !filterBrandId && !filterCategoryId && !price && page === 0 && (
-              <StoreHero categories={categories} onCategory={chooseCategory} onOpen={handleOpenProduct} />
+              <StoreHero onCategory={chooseCategory} onOpen={handleOpenProduct} />
             )}
             <Catalog
               products={displayedProducts}
@@ -1019,10 +1334,10 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
               onPage={(value) => { setPage(value); document.getElementById("catalog")?.scrollIntoView(); }}
               onReset={() => chooseCategory("")}
               onRetry={reloadCatalog}
-              onOpen={handleOpenProduct}
+              onOpen={openProductVariant}
               onFavorite={handleToggleWishlist}
               onCompare={handleToggleCompare}
-              onAdd={handleAddToCart}
+              onPurchase={startPurchase}
             />
           </div>
         )}
@@ -1031,7 +1346,7 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
             <div className="mx-auto max-w-7xl px-4 pt-4 flex items-center justify-between">
               <button
                 onClick={showStore}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-white border border-slate-200 px-3.5 py-2 text-xs font-bold text-slate-700 shadow-sm hover:text-indigo-600"
+                className="inline-flex items-center gap-1.5 store-glass rounded-xl px-3.5 py-2 text-xs font-bold text-slate-700 hover:text-emerald-800"
               >
                 ← Tiếp tục mua sắm
               </button>
@@ -1045,13 +1360,21 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
             <ProductDetailClient
               key={selectedProduct.id}
               product={selectedProduct}
+              initialVariantId={selections[selectedProduct.id]}
+              onVariantChange={(variant) => rememberVariant(selectedProduct.id, variant)}
               jwtToken={customer.token}
               compatibleItems={selectedProduct.compatibleItems ?? []}
               onAddToCart={handleAddToCart}
+              onBuyNow={handleBuyNow}
               onSelectProduct={handleOpenProduct}
               onToggleCompare={handleToggleCompare}
               onToggleWishlist={handleToggleWishlist}
               isWishlisted={wishlistIds.includes(selectedProduct.id)}
+              onRequireAuth={() => {
+                setAuthError("");
+                setAuthModalOpen(true);
+              }}
+              onRatingUpdated={handleProductRatingUpdated}
             />
           </div>
         )}
@@ -1059,7 +1382,7 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
         {/* WISHLIST VIEW */}
         {activeView === "WISHLIST" && (
           <div className="mx-auto max-w-7xl px-4 py-8">
-            <div className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
+            <div className="store-glass rounded-3xl p-6">
               <div className="flex items-center justify-between border-b border-slate-100 pb-4 mb-6">
                 <div>
                   <h2 className="text-xl font-extrabold text-slate-900">
@@ -1071,7 +1394,7 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
                 </div>
                 <button
                   onClick={showStore}
-                  className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white"
+                  className="rounded-xl store-primary px-4 py-2 text-xs font-bold text-white"
                 >
                   Tiếp tục mua sắm
                 </button>
@@ -1084,10 +1407,13 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
               ) : (
                 <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-4">
                   {savedProducts
-                    .map((p) => (
+                    .map((p) => {
+                      const inStockVar = p.variants?.find((v) => v.stock_quantity > 0);
+                      const fallbackVar = inStockVar ?? p.variants?.[0];
+                      return (
                       <div
                         key={p.id}
-                        className="flex flex-col justify-between rounded-2xl border border-slate-200 p-4"
+                        className="store-glass-inset flex flex-col justify-between rounded-2xl border p-4"
                       >
                         <div
                           onClick={() => handleOpenProduct(p.id)}
@@ -1097,29 +1423,33 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
                             name={p.name}
                             productType={p.product_type}
                             brandName={p.brand_name}
+                            imageUrl={fallbackVar?.image_url}
                             size="sm"
                           />
                           <h3 className="mt-3 text-sm font-bold text-slate-900">
                             {p.name}
                           </h3>
                           <div className="mt-1 text-base font-black text-rose-600">
-                            {formatVND(p.base_price)}
+                            {formatVND(Number(fallbackVar?.price ?? p.base_price))}
                           </div>
                         </div>
                         <div className="mt-4 flex gap-2">
-                          <button
-                            onClick={() =>
-                              handleAddToCart(
-                                p.id,
-                                p.variants?.[0],
-                                1,
-                                false
-                              )
-                            }
-                            className="flex-1 rounded-xl bg-indigo-600 py-2 text-xs font-bold text-white"
-                          >
-                            + Thêm giỏ
-                          </button>
+                          {inStockVar ? (
+                            <button
+                              onClick={() => startPurchase(p, "cart")}
+                              className="flex-1 rounded-xl store-primary py-2 text-xs font-bold text-white"
+                            >
+                              + Thêm giỏ
+                            </button>
+                          ) : (
+                            <button
+                              disabled={!fallbackVar}
+                              onClick={() => startPurchase(p, "buy")}
+                              className="flex-1 rounded-xl bg-amber-700 py-2 text-xs font-bold text-white disabled:opacity-50"
+                            >
+                              Đặt trước
+                            </button>
+                          )}
                           <button
                             onClick={() => handleToggleWishlist(p.id)}
                             className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-bold text-rose-600"
@@ -1128,7 +1458,8 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
                           </button>
                         </div>
                       </div>
-                    ))}
+                      );
+                    })}
                 </div>
               )}
             </div>
@@ -1138,7 +1469,7 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
         {/* MY ORDERS VIEW */}
         {activeView === "ORDERS" && (
           <div className="mx-auto max-w-5xl px-4 py-8 space-y-6">
-            <div className="flex items-center justify-between rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
+            <div className="flex items-center justify-between store-glass rounded-3xl p-6">
               <div>
                 <h2 className="text-xl font-extrabold text-slate-900">
                   Đơn hàng của {customer.fullName}
@@ -1149,7 +1480,7 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
               </div>
               <button
                 onClick={showStore}
-                className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white"
+                className="rounded-xl store-primary px-4 py-2 text-xs font-bold text-white"
               >
                 + Mua thêm sản phẩm
               </button>
@@ -1161,7 +1492,7 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
                 Đang tải lịch sử đơn hàng...
               </div>
             ) : myOrders.length === 0 ? (
-              <div className="rounded-3xl border border-slate-200 bg-white p-12 text-center">
+              <div className="store-glass rounded-3xl p-12 text-center">
                 <div className="text-base font-bold text-slate-800">
                   Bạn chưa có đơn hàng nào
                 </div>
@@ -1174,18 +1505,23 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
                 {myOrders.map((ord) => (
                   <div
                     key={ord.id}
-                    className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm"
+                    className="store-glass rounded-3xl p-6"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
                       <div>
-                        <span className="font-mono text-sm font-black text-indigo-600">
+                        <span className="font-mono text-sm font-black text-emerald-800">
                           Mã đơn: #{ord.order_code}
                         </span>
+                        {ord.is_preorder && (
+                          <span className="ml-2 inline-block rounded bg-amber-100 px-2.5 py-0.5 text-xs font-bold text-amber-800">
+                            Đặt trước
+                          </span>
+                        )}
                         <span className={`ml-3 inline-block rounded px-2.5 py-0.5 text-xs font-bold ${
                           ord.payment_method === "VIETQR" && ord.payment_status === "PAID" ? "bg-emerald-100 text-emerald-800" : "bg-slate-100 text-slate-600"
                         }`}>
                           {ord.payment_method === "VIETQR" ? "VietQR" : ord.payment_method}
-                          {ord.payment_method === "VIETQR" && (ord.payment_status === "PAID" ? " · Đã thanh toán" : ord.status === "CANCELLED" ? " · Chưa thanh toán" : " · Chờ chuyển khoản")}
+                          {ord.payment_method === "VIETQR" && (ord.payment_status === "REFUNDED" ? " · Đã hoàn tiền" : ord.payment_status === "PAID" ? (ord.is_preorder ? " · Đã cọc 10%" : " · Đã thanh toán") : ord.status === "CANCELLED" ? " · Chưa thanh toán" : (ord.is_preorder ? " · Chờ cọc 10%" : " · Chờ chuyển khoản"))}
                         </span>
                       </div>
                       <div className="flex items-center gap-3">
@@ -1198,11 +1534,18 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
                               : "bg-amber-100 text-amber-800"
                           }`}
                         >
-                          {({ PENDING: "Chờ xác nhận", CONFIRMED: "Đã xác nhận", SHIPPING: "Đang giao", COMPLETED: "Hoàn tất", CANCELLED: "Đã hủy" } as Record<string, string>)[ord.status] ?? ord.status}
+                          {orderStatusLabels[ord.status] ?? ord.status}
                         </span>
-                        <span className="text-lg font-black text-rose-600">
-                          {formatVND(Number(ord.total_amount))}
-                        </span>
+                        <div className="text-right">
+                          <span className="text-lg font-black text-rose-600">
+                            {formatVND(Number(ord.total_amount))}
+                          </span>
+                          {ord.is_preorder && ord.status !== "RETURNED" && (
+                            <span className="block text-[11px] font-bold text-amber-800">
+                              Cọc 10%: {formatVND(Number(ord.deposit_amount ?? Math.round(Number(ord.total_amount) * 0.1)))} · Còn lại: {formatVND(Math.max(0, Number(ord.total_amount) - Number(ord.deposit_amount ?? Math.round(Number(ord.total_amount) * 0.1))))}
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
 
@@ -1210,18 +1553,33 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
                       {(ord.items || []).map((it: any, idx: number) => (
                         <div
                           key={idx}
-                          className="flex items-center justify-between rounded-xl bg-slate-50 px-4 py-2.5 text-xs"
+                          className="flex flex-wrap items-center justify-between gap-2 store-glass-inset rounded-xl px-4 py-2.5 text-xs"
                         >
                           <div>
                             <span className="font-bold text-slate-900">
                               {variantName(it.product_name, it.storage_gb)}
                             </span>{" "}
                             <span className="text-slate-500">
-                              ({it.color} • Mã: {it.sku})
+                              ({it.color}{(it.ram_gb || it.storage_gb) ? ` · ${configurationLabel(it.ram_gb, it.storage_gb)}` : ""} • Mã: {it.sku})
                             </span>
                           </div>
-                          <div className="font-bold text-slate-800">
-                            {it.quantity} x {formatVND(Number(it.unit_price))}
+                          <div className="flex items-center gap-3">
+                            <span className="font-bold text-slate-800">
+                              {it.quantity} x {formatVND(Number(it.unit_price))}
+                            </span>
+                            {ord.status === "COMPLETED" && (
+                              <button
+                                type="button"
+                                onClick={() => void handleOpenProduct(it.product_id, true, "danh-gia")}
+                                className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold transition ${
+                                  it.reviewed
+                                    ? "border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
+                                    : "border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50"
+                                }`}
+                              >
+                                {it.reviewed ? "✓ Xem đánh giá" : "★ Đánh giá"}
+                              </button>
+                            )}
                           </div>
                         </div>
                       ))}
@@ -1233,25 +1591,29 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
                         {ord.shipping_address?.location && <a className="store-text-button" href={deliveryMapUrl(ord.shipping_address.location)} target="_blank" rel="noopener noreferrer">Xem vị trí trên Google Maps</a>}
                       </div>
                       {ord.promo_code && <span className="font-medium text-emerald-800">Giảm {formatVND(Number(ord.discount_amount))} · {ord.promo_code}</span>}
-                      {ord.payment_method === "VIETQR" && ord.payment_status !== "PAID" && ord.status !== "CANCELLED" && <button type="button" disabled={loadingPayment} onClick={() => showOrderPayment(ord.id)} className="store-primary rounded-lg px-3 py-2">Xem mã VietQR</button>}
-                      {ord.status === "PENDING" && !(ord.payment_method === "VIETQR" && ord.payment_status === "PAID") && <button type="button" disabled={cancellingOrder !== null} className="rounded-lg border border-rose-200 px-3 py-2 text-rose-700 disabled:opacity-50" onClick={() => handleCancelOrder(ord.id)}>
-                        {cancellingOrder === ord.id ? "Đang hủy…" : "Hủy đơn"}
+                      {ord.payment_method === "VIETQR" && ord.payment_status === "UNPAID" && ord.status !== "CANCELLED" && ord.cancellation_status !== "REQUESTED" && <button type="button" disabled={loadingPayment} onClick={() => showOrderPayment(ord.id)} className="store-primary rounded-lg px-3 py-2">Xem mã VietQR</button>}
+                      {ord.cancellation_status && <span className="rounded-lg bg-slate-100 px-3 py-2 font-semibold text-slate-700">{cancellationLabels[ord.cancellation_status]}</span>}
+                      {ord.status === "PENDING" && ord.cancellation_status !== "REQUESTED" && !(ord.payment_method === "VIETQR" && ord.payment_status === "PAID") && <button type="button" disabled={cancellingOrder !== null} className="rounded-lg border border-rose-200 px-3 py-2 text-rose-700 disabled:opacity-50" onClick={() => handleCancelOrder(ord.id)}>
+                        {cancellingOrder === ord.id ? "Đang gửi…" : "Yêu cầu hủy đơn"}
                       </button>}
                     </div>
+                    <OrderReturnPanel order={ord} token={customer.token || ""} onChange={() => fetchMyOrders(true)} />
                   </div>
                 ))}
               </div>
             )}
           </div>
         )}
-        {activeView === "CART" && <CartCheckout key={customer.userId ?? "guest"}
-          cart={cart.map((item) => ({
+        {(activeView === "CART" || activeView === "BUY_NOW") && <CartCheckout
+          key={`${isBuyNowView ? "buy-now" : "cart"}-${customer.userId ?? "guest"}`}
+          mode={isBuyNowView ? "BUY_NOW" : "CART"}
+          cart={checkoutCart.map((item) => ({
             ...item,
-            imageUrl: products.find((product) => product.id === item.productId)?.variants
+            imageUrl: [selectedProduct, ...products, ...savedProducts].find((product) => product?.id === item.productId)?.variants
               ?.find((variant) => variant.id === item.variantId)?.image_url ?? item.imageUrl,
           }))} shipping={checkoutForm} fieldErrors={shippingErrors} token={customer.token}
           loading={checkoutLoading || cartRefreshing} error={checkoutError} needsRefresh={needsCartRefresh}
-          method={method} vietqrAvailable={vietqrAvailable} subtotal={Number(quote?.subtotal ?? totalCartAmount)}
+          method={method} vietqrAvailable={vietqrAvailable} subtotal={Number(quote?.subtotal ?? totalCheckoutAmount)}
           discount={Number(quote?.discount_amount ?? 0)} appliedCode={quote?.promo_code ?? ""}
           promoError={promoError} applyingCode={applyingCode}
           onShipping={(field, value) => {
@@ -1265,18 +1627,32 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
             if (!needsCartRefresh) setCheckoutError("");
           }}
           onMethod={setMethod}
-          onApply={applyPromo} onRemoveCode={clearQuote} onOpenProduct={handleOpenProduct}
-          onQuantity={handleUpdateCartQty} onRefresh={refreshCart} onCheckout={handleCheckoutSubmit}
+          onApply={applyPromo} onRemoveCode={clearQuote} onOpenProduct={openProductVariant}
+          onQuantity={handleUpdateCheckoutQty} onRefresh={refreshCart} onCheckout={handleCheckoutSubmit}
           onSignIn={() => { setAuthError(""); setAuthModalOpen(true); }} onContinueShopping={showStore}
         />}
       </main>
-      <ShoppingChat onOpenProduct={handleOpenProduct} hidden={authModalOpen || profileOpen || compareOpen || !!payment} />
+      {purchaseRequest?.product.variants?.length ? (
+        <VariantPurchaseDialog product={purchaseRequest.product} variants={purchaseRequest.product.variants}
+          action={purchaseRequest.action} onDismiss={() => setPurchaseRequest(null)}
+          onConfirm={(variant) => {
+            rememberVariant(purchaseRequest.product.id, variant);
+            setPurchaseRequest(null);
+            startPurchase(purchaseRequest.product, purchaseRequest.action, variant);
+          }} />
+      ) : null}
+      <ShoppingChat onOpenProduct={handleOpenProduct} hidden={authModalOpen || profileOpen || compareOpen || !!payment || !!purchaseRequest} />
 
       {profileOpen && customer.token && <CustomerProfile
-        key={customer.userId} profile={customer} onSave={saveProfile} onClose={() => setProfileOpen(false)} onLogout={logout}
+        key={customer.userId}
+        profile={customer}
+        onSave={saveProfile}
+        onChangePassword={changePassword}
+        onClose={() => setProfileOpen(false)}
+        onLogout={logout}
       />}
-      {payment && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-sm">
-        <div role="dialog" aria-modal="true" aria-labelledby="qr-title" className="checkout-card max-h-[92dvh] w-full max-w-md space-y-4 overflow-y-auto">
+      {payment && <div className="store-glass-overlay fixed inset-0 z-50 flex items-center justify-center p-4">
+        <div role="dialog" aria-modal="true" aria-labelledby="qr-title" className="checkout-card store-glass-dialog max-h-[92dvh] w-full max-w-md space-y-4 overflow-y-auto">
           <div className="flex justify-between gap-4">
             <h2 id="qr-title">Chuyển khoản VietQR</h2>
             <button type="button" aria-label="Đóng mã QR" onClick={() => setPayment(null)} className="rounded-lg bg-slate-100 px-3 py-1">✕</button>
@@ -1288,13 +1664,15 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
             </p>
             <button type="button" onClick={() => setPayment(null)} className="store-primary rounded-lg px-3 py-2">Xem đơn hàng</button>
           </> : <>
-            <p>Quét mã bằng ứng dụng ngân hàng. Kiểm tra người nhận, số tiền và giữ nguyên nội dung chuyển khoản.</p>
+            <p>{payment.is_preorder
+              ? `Quét mã bằng ứng dụng ngân hàng để đặt cọc 10% đơn đặt trước${payment.total_amount ? ` (tổng giá trị ${formatVND(Number(payment.total_amount))})` : ""}.`
+              : "Quét mã bằng ứng dụng ngân hàng. Kiểm tra người nhận, số tiền và giữ nguyên nội dung chuyển khoản."}</p>
             <img src={payment.qr_image} alt={`Mã VietQR cho đơn ${payment.reference}`} className="mx-auto h-52 w-52 rounded-lg border border-slate-200" />
             <dl className="space-y-1 text-sm">
               <div className="flex justify-between gap-3"><dt>Người nhận</dt><dd className="text-right font-bold">{payment.account_name}</dd></div>
               <div className="flex justify-between gap-3"><dt>Ngân hàng</dt><dd>{payment.bank_bin === "970418" ? "BIDV" : payment.bank_bin}</dd></div>
               <div className="flex justify-between gap-3"><dt>Số tài khoản</dt><dd>{payment.account_number}</dd></div>
-              <div className="flex justify-between gap-3"><dt>Số tiền</dt><dd className="font-bold">{formatVND(Number(payment.amount))}</dd></div>
+              <div className="flex justify-between gap-3"><dt>{payment.is_preorder ? "Số tiền cọc (10%)" : "Số tiền"}</dt><dd className="font-bold">{formatVND(Number(payment.amount))}</dd></div>
               <div className="flex justify-between gap-3"><dt>Nội dung</dt><dd className="font-mono">{payment.reference}</dd></div>
             </dl>
             <p role="status" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
@@ -1307,17 +1685,23 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
 
       {/* PRODUCT COMPARISON MODAL */}
       {compareOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-4xl rounded-3xl bg-white p-6 shadow-2xl max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-4">
+        <div className="store-glass-overlay fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div role="dialog" aria-modal="true" aria-labelledby="compare-title" aria-describedby="compare-help" className="store-glass-dialog w-full max-w-4xl p-6 max-h-[90dvh] overflow-y-auto">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-4">
               <div>
-                <h3 className="text-lg font-extrabold text-slate-900">
+                <h3 id="compare-title" className="text-lg font-extrabold text-slate-900">
                   ⇄ So sánh Thông số Sản phẩm ({compareItems.length}/3)
                 </h3>
+                <p id="compare-help" className="mt-1 text-sm text-slate-700">
+                  {compareItems.length < 3
+                    ? "Nhấn “Đóng” để chọn thêm thiết bị so sánh."
+                    : "Đã đủ 3 thiết bị. Để chọn thiết bị khác, hãy xóa một thiết bị rồi nhấn “Đóng”."}
+                </p>
               </div>
               <button
+                type="button"
                 onClick={() => setCompareOpen(false)}
-                className="rounded-xl bg-slate-100 px-3 py-1.5 text-xs font-bold text-slate-700"
+                className="min-h-10 shrink-0 rounded-xl bg-slate-100 px-3 py-1.5 text-xs font-bold text-slate-700"
               >
                 ✕ Đóng
               </button>
@@ -1332,7 +1716,7 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
                 {compareItems.map((item) => (
                   <div
                     key={item.id}
-                    className="rounded-2xl border border-slate-200 p-4 flex flex-col justify-between"
+                    className="store-glass-inset rounded-2xl border p-4 flex flex-col justify-between"
                   >
                     <div>
                       <ProductVisual
@@ -1351,7 +1735,7 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
                         {Object.entries(item.specs_json || {}).map(([k, v]) => (
                           <div
                             key={k}
-                            className="flex justify-between rounded bg-slate-50 px-2 py-1"
+                            className="store-glass-inset flex justify-between rounded px-2 py-1"
                           >
                             <span className="text-slate-400 uppercase text-[10px] font-bold">
                               {k}
@@ -1369,7 +1753,7 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
                           setCompareOpen(false);
                           handleOpenProduct(item.id);
                         }}
-                        className="flex-1 rounded-xl bg-indigo-600 py-2 text-xs font-bold text-white"
+                        className="flex-1 rounded-xl store-primary py-2 text-xs font-bold text-white"
                       >
                         Xem chi tiết
                       </button>
@@ -1392,35 +1776,45 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
         </div>
       )}
 
-      {/* CUSTOMER LOGIN / REGISTER MODAL */}
+      {/* CUSTOMER LOGIN / REGISTER / FORGOT PASSWORD MODAL */}
       {authModalOpen && !customer.token && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-sm">
-          <div role="dialog" aria-modal="true" aria-label="Tài khoản" className="max-h-[calc(100dvh-32px)] w-full max-w-md overflow-y-auto rounded-3xl bg-white p-6 shadow-2xl space-y-5">
+        <div className="store-glass-overlay fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div role="dialog" aria-modal="true" aria-label="Tài khoản" className="store-glass-dialog max-h-[calc(100dvh-32px)] w-full max-w-md overflow-y-auto p-6 space-y-5">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div>
                 <h3 className="text-lg font-extrabold text-slate-900">
                   {authMode === "LOGIN"
                     ? "Đăng nhập Tài khoản Khách hàng"
-                    : "Đăng ký Thành viên Mới"}
+                    : authMode === "REGISTER"
+                    ? "Đăng ký Thành viên Mới"
+                    : "Khôi phục Mật khẩu"}
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Đăng nhập để đặt hàng và theo dõi lịch sử mua sắm
+                  {authMode === "FORGOT"
+                    ? "Xác minh bằng mật khẩu cũ từng sử dụng để đặt mật khẩu mới"
+                    : "Đăng nhập để đặt hàng và theo dõi lịch sử mua sắm"}
                 </p>
               </div>
               <button
-                onClick={() => setAuthModalOpen(false)}
+                type="button"
+                onClick={() => {
+                  setAuthModalOpen(false);
+                  setAuthError("");
+                  setAuthNotice("");
+                }}
                 className="rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-bold text-slate-600"
               >
                 ✕
               </button>
             </div>
 
-            <div className="grid grid-cols-2 gap-2 rounded-xl bg-slate-100 p-1">
+            <div className="store-glass-inset grid grid-cols-3 gap-1.5 rounded-xl border p-1">
               <button
                 type="button"
                 onClick={() => {
                   setAuthMode("LOGIN");
                   setAuthError("");
+                  setAuthNotice("");
                 }}
                 className={`rounded-lg py-2 text-xs font-extrabold ${
                   authMode === "LOGIN"
@@ -1435,6 +1829,7 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
                 onClick={() => {
                   setAuthMode("REGISTER");
                   setAuthError("");
+                  setAuthNotice("");
                 }}
                 className={`rounded-lg py-2 text-xs font-extrabold ${
                   authMode === "REGISTER"
@@ -1444,7 +1839,29 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
               >
                 Đăng ký mới
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!forgotEmail && loginEmail.trim()) setForgotEmail(loginEmail.trim());
+                  setAuthMode("FORGOT");
+                  setAuthError("");
+                  setAuthNotice("");
+                }}
+                className={`rounded-lg py-2 text-xs font-extrabold ${
+                  authMode === "FORGOT"
+                    ? "bg-white text-slate-900 shadow-sm"
+                    : "text-slate-600"
+                }`}
+              >
+                Quên mật khẩu
+              </button>
             </div>
+
+            {authNotice && (
+              <div role="status" className="rounded-xl bg-emerald-50 p-3 text-xs font-bold text-emerald-800 border border-emerald-200">
+                {authNotice}
+              </div>
+            )}
 
             {authError && (
               <div role="alert" className="rounded-xl bg-rose-50 p-3 text-xs font-bold text-rose-600 border border-rose-200">
@@ -1453,7 +1870,7 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
             )}
 
             {authMode === "LOGIN" ? (
-              <form onSubmit={(event) => { event.preventDefault(); void signIn(); }} className="space-y-3.5">
+              <form onSubmit={(event) => { event.preventDefault(); void signIn(); }} className="space-y-3.5" noValidate>
                 <div>
                   <label htmlFor="customer-login-email" className="block text-xs font-bold text-slate-700 mb-1">
                     Email
@@ -1462,51 +1879,68 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
                     type="email"
                     required
                     id="customer-login-email" aria-describedby="customer-login-email-hint" autoComplete="username" maxLength={150}
+                    placeholder="ten@gmail.com"
                     value={loginEmail}
                     onChange={(e) => setLoginEmail(e.target.value)}
-                    className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-xs"
+                    className="w-full rounded-xl border border-slate-400/70 bg-white/45 px-3.5 py-2.5 text-xs"
                   />
                   <p id="customer-login-email-hint" className="mt-1 text-xs text-slate-600">{emailHint}</p>
                 </div>
                 <div>
-                  <label htmlFor="customer-login-password" className="block text-xs font-bold text-slate-700 mb-1">
-                    Mật khẩu
-                  </label>
+                  <div className="mb-1 flex items-center justify-between">
+                    <label htmlFor="customer-login-password" className="block text-xs font-bold text-slate-700">
+                      Mật khẩu
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (loginEmail.trim()) setForgotEmail(loginEmail.trim());
+                        setAuthMode("FORGOT");
+                        setAuthError("");
+                        setAuthNotice("");
+                      }}
+                      className="text-xs font-bold text-emerald-800 hover:underline"
+                    >
+                      Quên mật khẩu?
+                    </button>
+                  </div>
                   <input
                     type="password"
                     required
                     id="customer-login-password" autoComplete="current-password" maxLength={128}
                     value={loginPassword}
                     onChange={(e) => setLoginPassword(e.target.value)}
-                    className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-xs"
+                    className="w-full rounded-xl border border-slate-400/70 bg-white/45 px-3.5 py-2.5 text-xs"
                   />
                 </div>
 
                 <button
                   type="submit"
                   disabled={authBusy}
-                  className="w-full rounded-xl bg-indigo-600 py-3 text-xs font-extrabold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-60"
+                  className="w-full rounded-xl store-primary py-3 text-xs font-extrabold text-white shadow-sm disabled:opacity-60"
                 >
                   {authBusy ? "Đang xử lý…" : "Đăng nhập"}
                 </button>
-                {demoEmail && <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700">
+                {demoEmail && <div className="store-glass-inset rounded-xl border p-3 text-xs text-slate-700">
                   <button type="button" disabled={authBusy} onClick={() => void signIn(true)} className="font-bold text-emerald-800 underline disabled:opacity-60">Dùng tài khoản khách mẫu</button>
                   <span className="mt-1 block break-all">{demoEmail}</span>
                 </div>}
               </form>
-            ) : (
-              <form onSubmit={handleRegisterSubmit} className="space-y-3">
+            ) : authMode === "REGISTER" ? (
+              <form onSubmit={handleRegisterSubmit} className="space-y-3" noValidate>
                 <div>
                   <label htmlFor="customer-register-name" className="block text-xs font-bold text-slate-700 mb-1">
                     Họ và tên *
                   </label>
                   <input
                     required
+                    minLength={2}
+                    maxLength={100}
                     id="customer-register-name" autoComplete="name"
                     value={regName}
                     onChange={(e) => setRegName(e.target.value)}
-                    placeholder="Nguyễn Văn A"
-                    className="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-xs"
+                    placeholder="Nguyễn Văn A (không chứa chữ số)"
+                    className="w-full rounded-xl border border-slate-400/70 bg-white/45 px-3.5 py-2 text-xs"
                   />
                 </div>
                 <div>
@@ -1520,24 +1954,24 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
                     value={regEmail}
                     onChange={(e) => setRegEmail(e.target.value)}
                     placeholder="khachhang@gmail.com"
-                    className="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-xs"
+                    className="w-full rounded-xl border border-slate-400/70 bg-white/45 px-3.5 py-2 text-xs"
                   />
                 </div>
                 <div>
                   <label htmlFor="customer-register-phone" className="block text-xs font-bold text-slate-700 mb-1">
-                    Số điện thoại
+                    Số điện thoại (tùy chọn)
                   </label>
                   <input
                     value={regPhone}
                     onChange={(e) => setRegPhone(e.target.value)}
-                    id="customer-register-phone" type="tel" autoComplete="tel"
-                    placeholder="0988123456"
-                    className="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-xs"
+                    id="customer-register-phone" type="tel" autoComplete="tel" maxLength={20}
+                    placeholder="0988123456 hoặc +84988123456"
+                    className="w-full rounded-xl border border-slate-400/70 bg-white/45 px-3.5 py-2 text-xs"
                   />
                 </div>
                 <div>
                   <label htmlFor="customer-register-password" className="block text-xs font-bold text-slate-700 mb-1">
-                    Mật khẩu *
+                    Mật khẩu * (tối thiểu 8 ký tự)
                   </label>
                   <input
                     type="password"
@@ -1545,15 +1979,81 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
                     id="customer-register-password" autoComplete="new-password" minLength={8} maxLength={128}
                     value={regPassword}
                     onChange={(e) => setRegPassword(e.target.value)}
-                    className="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-xs"
+                    className="w-full rounded-xl border border-slate-400/70 bg-white/45 px-3.5 py-2 text-xs"
                   />
                 </div>
                 <button
                   type="submit"
                   disabled={authBusy}
-                  className="w-full rounded-xl bg-indigo-600 py-3 text-xs font-extrabold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-60"
+                  className="w-full rounded-xl store-primary py-3 text-xs font-extrabold text-white shadow-sm disabled:opacity-60"
                 >
                   {authBusy ? "Đang xử lý…" : "Tạo tài khoản"}
+                </button>
+              </form>
+            ) : (
+              <form onSubmit={handleForgotSubmit} className="space-y-3" noValidate>
+                <div>
+                  <label htmlFor="customer-forgot-email" className="block text-xs font-bold text-slate-700 mb-1">
+                    Email tài khoản *
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    id="customer-forgot-email" autoComplete="email" maxLength={150}
+                    value={forgotEmail}
+                    onChange={(e) => setForgotEmail(e.target.value)}
+                    placeholder="ten@gmail.com"
+                    className="w-full rounded-xl border border-slate-400/70 bg-white/45 px-3.5 py-2 text-xs"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="customer-forgot-old-password" className="block text-xs font-bold text-slate-700 mb-1">
+                    Mật khẩu cũ từng sử dụng *
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    id="customer-forgot-old-password" autoComplete="off" maxLength={128}
+                    value={forgotOldPassword}
+                    onChange={(e) => setForgotOldPassword(e.target.value)}
+                    placeholder="Nhập một mật khẩu cũ bạn còn nhớ"
+                    className="w-full rounded-xl border border-slate-400/70 bg-white/45 px-3.5 py-2 text-xs"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="customer-forgot-new-password" className="block text-xs font-bold text-slate-700 mb-1">
+                    Mật khẩu mới * (tối thiểu 8 ký tự)
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    id="customer-forgot-new-password" autoComplete="new-password" minLength={8} maxLength={128}
+                    value={forgotNewPassword}
+                    onChange={(e) => setForgotNewPassword(e.target.value)}
+                    placeholder="Nhập mật khẩu mới"
+                    className="w-full rounded-xl border border-slate-400/70 bg-white/45 px-3.5 py-2 text-xs"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="customer-forgot-confirm-password" className="block text-xs font-bold text-slate-700 mb-1">
+                    Xác nhận mật khẩu mới *
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    id="customer-forgot-confirm-password" autoComplete="new-password" minLength={8} maxLength={128}
+                    value={forgotConfirmPassword}
+                    onChange={(e) => setForgotConfirmPassword(e.target.value)}
+                    placeholder="Nhập lại mật khẩu mới"
+                    className="w-full rounded-xl border border-slate-400/70 bg-white/45 px-3.5 py-2 text-xs"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={authBusy}
+                  className="w-full rounded-xl store-primary py-3 text-xs font-extrabold text-white shadow-sm disabled:opacity-60"
+                >
+                  {authBusy ? "Đang đặt lại…" : "Đặt lại mật khẩu"}
                 </button>
               </form>
             )}
@@ -1562,13 +2062,25 @@ export default function CustomerStorefront({ initialView = "STORE" }: { initialV
         </div>
       )}
 
-      <footer className="store-footer">
-        <div className="store-shell">
-          <strong>PhoneStore</strong>
-          <span>Điện thoại & phụ kiện · Thanh toán khi nhận hàng</span>
-
-        </div>
-      </footer>
+      <StoreFooter
+        onHome={() => {
+          showStore();
+          window.scrollTo({ top: 0, behavior: "smooth" });
+        }}
+        onCategory={chooseCategory}
+        onOrders={() => {
+          showStore();
+          if (customer.token) {
+            setActiveView("ORDERS");
+            window.scrollTo({ top: 0, behavior: "smooth" });
+          } else {
+            setAuthError("");
+            setAuthNotice("");
+            setAuthModalOpen(true);
+          }
+        }}
+        onCart={showCart}
+      />
     </div>
   );
 }

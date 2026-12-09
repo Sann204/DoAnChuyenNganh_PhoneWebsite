@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 
+import SalesMixReport, { type BestSeller, type SalesGroup } from "./SalesMixReport";
+
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "";
 const categories = {
   COGS: "Giá vốn hàng đã bán", PAYROLL: "Nhân sự", RENT: "Mặt bằng", SHIPPING: "Giao hàng",
@@ -11,7 +13,7 @@ type ExpenseCategory = keyof typeof categories;
 type Expense = { id: number; expense_date: string; title: string; category: ExpenseCategory; amount: number };
 type Totals = { revenue: number; discounts: number; expenses: number; completed_orders: number; placed_orders: number; units: number };
 type Day = Totals & { day: string };
-type Report = { start: string; end: string; summary: Totals; daily: Day[]; recent_expenses: Expense[]; expense_categories: {category: ExpenseCategory; total: number}[] };
+type Report = { sales_breakdown: SalesGroup[]; best_sellers: BestSeller[]; start: string; end: string; summary: Totals; daily: Day[]; recent_expenses: Expense[]; expense_categories: {category: ExpenseCategory; total: number}[] };
 
 const formatMoney = (value: number) => new Intl.NumberFormat("vi-VN", { style: "currency", currency: "VND" }).format(Number(value));
 const dateShort = (value: string) => value.slice(5).split("-").reverse().join("/");
@@ -166,6 +168,7 @@ export default function BusinessDashboard({ token }: { token: string }) {
           <div><span>Chi phí đã ghi</span><strong>{formatMoney(summary.expenses)}</strong><small>{data?.expense_categories.length} nhóm chi phí</small></div>
           <div><span>Chênh lệch thu – chi</span><strong>{formatMoney(Number(summary.revenue) - Number(summary.expenses))}</strong><small>Dựa trên các khoản chi đã nhập</small></div>
         </div>
+        <SalesMixReport bestSellers={data.best_sellers} groups={data.sales_breakdown} />
         <section className="business-card">
           <div className="business-chart-heading"><h2>Doanh thu và chi phí theo thời gian</h2><span>{summary.placed_orders} đơn đặt trong kỳ</span></div>
           <div className="business-legend"><span><i /> Doanh thu</span><span><i /> Chi phí</span></div>

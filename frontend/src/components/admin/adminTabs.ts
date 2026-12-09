@@ -4,6 +4,7 @@ export const adminTabUrls = {
   "products": "/admin?tab=products",
   "users": "/admin?tab=users",
   "vouchers": "/admin?tab=vouchers",
+  "reviews": "/admin?tab=reviews",
   "business": "/admin/kinh-doanh",
 } as const;
 

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { configurationLabel } from "@/components/product/variantName";
 import ProductVisual from "@/components/product/ProductVisual";
 import { money } from "@/components/storefront/Storefront";
 import VoucherPicker from "@/components/storefront/VoucherPicker";
@@ -12,16 +13,19 @@ export interface CartItem {
   brandName: string;
   sku: string;
   color: string;
+  ramGb?: number | null;
   storageGb: number | null;
   unitPrice: number;
   quantity: number;
   maxStock: number;
   imageUrl?: string;
+  isPreorder?: boolean;
 }
 
 export type PaymentMethod = "COD" | "VIETQR";
 
 interface Props {
+  mode?: "CART" | "BUY_NOW";
   cart: CartItem[];
   shipping: ShippingDraft;
   fieldErrors: ShippingErrors;
@@ -41,7 +45,7 @@ interface Props {
   onMethod: (method: PaymentMethod) => void;
   onApply: (code: string) => Promise<boolean>;
   onRemoveCode: () => void;
-  onOpenProduct: (id: number) => void;
+  onOpenProduct: (id: number, variantId: number) => void;
   onQuantity: (id: number, delta: number) => void;
   onRefresh: () => void;
   onCheckout: (event: FormEvent) => void;
@@ -51,6 +55,8 @@ interface Props {
 
 export default function CartCheckout(props: Props) {
   const { cart, shipping, fieldErrors, token, loading } = props;
+  const isBuyNow = props.mode === "BUY_NOW";
+  const isPreorderCheckout = isBuyNow && cart.some((item) => item.isPreorder);
   const signedIn = !!token;
   const [locating, setLocating] = useState(false);
   const [locationError, setLocationError] = useState("");
@@ -89,44 +95,52 @@ export default function CartCheckout(props: Props) {
   const fieldError = (field: keyof ShippingFields) => fieldErrors[field] &&
     <span className="checkout-field-error" id={`checkout-${field}-error`}>{fieldErrors[field]}</span>;
 
+  const fullTotal = Math.max(0, props.subtotal - props.discount);
+  const depositAmount = isPreorderCheckout ? Math.round(fullTotal * 0.1) : 0;
+  const payableAmount = isPreorderCheckout ? depositAmount : fullTotal;
+  const remainingAmount = Math.max(0, fullTotal - payableAmount);
+
   return (
     <section className="store-shell checkout-page" aria-labelledby="checkout-title">
       <header className="checkout-heading">
         <div>
-          <h1 id="checkout-title">Giỏ hàng</h1>
-          <p>{cart.reduce((sum, item) => sum + item.quantity, 0)} sản phẩm</p>
+          <h1 id="checkout-title">{isPreorderCheckout ? "Đặt trước sản phẩm" : isBuyNow ? "Thanh toán" : "Giỏ hàng"}</h1>
+          <p>{isPreorderCheckout ? "Đặt trước chỉ cần thanh toán 10% giá trị · Không thêm vào giỏ hàng" : isBuyNow ? "Mua ngay · Không thêm vào giỏ hàng" : `${cart.reduce((sum, item) => sum + item.quantity, 0)} sản phẩm`}</p>
         </div>
-        <button type="button" onClick={props.onContinueShopping} className="store-text-button">Tiếp tục mua sắm</button>
+        <button type="button" onClick={props.onContinueShopping} className="store-text-button">{isPreorderCheckout ? "Hủy đặt trước" : isBuyNow ? "Hủy thanh toán" : "Tiếp tục mua sắm"}</button>
       </header>
-      {cart.length === 0 ? <div className="store-empty"><p>Giỏ hàng của bạn đang trống.</p><button type="button" onClick={props.onContinueShopping}>Xem sản phẩm</button></div> : (
+      {cart.length === 0 ? <div className="store-glass store-empty"><p>{isBuyNow ? "Chưa có sản phẩm nào được chọn để thanh toán." : "Giỏ hàng của bạn đang trống."}</p><button type="button" onClick={props.onContinueShopping}>Xem sản phẩm</button></div> : (
         <div className="checkout-grid">
           <div className="checkout-stack">
-            <section className="checkout-card">
-              <h2>Sản phẩm đã chọn</h2>
+            <section className="store-glass checkout-card">
+              <h2>{isPreorderCheckout ? "Sản phẩm đặt trước" : isBuyNow ? "Sản phẩm đặt mua" : "Sản phẩm đã chọn"}</h2>
               {cart.map((item) => (
                 <div className="checkout-item" key={item.variantId}>
-                  <button type="button" className="checkout-item-thumb" aria-label={`Xem ${item.productName}`} onClick={() => props.onOpenProduct(item.productId)}>
+                  <button type="button" className="checkout-item-thumb" aria-label={`Xem ${item.productName}`} onClick={() => props.onOpenProduct(item.productId, item.variantId)}>
                     <ProductVisual name={item.productName} productType={item.productType} imageUrl={item.imageUrl} size="sm" />
                   </button>
                   <div>
-                    <button type="button" className="checkout-item-name" onClick={() => props.onOpenProduct(item.productId)}>{item.productName}</button>
-                    <p>{item.color}{item.storageGb ? ` · ${item.storageGb} GB` : ""}</p>
+                    <button type="button" className="checkout-item-name" onClick={() => props.onOpenProduct(item.productId, item.variantId)}>{item.productName}</button>
+                    <p>
+                      {item.color}{(item.ramGb || item.storageGb) ? ` · ${configurationLabel(item.ramGb, item.storageGb)}` : ""}
+                      {item.isPreorder && <span className="ml-2 inline-block rounded bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-800">Đặt trước</span>}
+                    </p>
                     <strong>{money(item.unitPrice)}</strong>
                   </div>
                   <div className="checkout-quantity">
                     <div>
-                      <button type="button" aria-label="Giảm số lượng" disabled={loading} onClick={() => props.onQuantity(item.variantId, -1)}>−</button>
+                      <button type="button" aria-label="Giảm số lượng" disabled={loading || (isBuyNow && item.quantity <= 1)} onClick={() => props.onQuantity(item.variantId, -1)}>−</button>
                       <span>{item.quantity}</span>
                       <button type="button" aria-label="Tăng số lượng" disabled={loading || item.quantity >= item.maxStock} onClick={() => props.onQuantity(item.variantId, 1)}>+</button>
                     </div>
-                    <button type="button" className="store-text-button" disabled={loading} onClick={() => props.onQuantity(item.variantId, -item.quantity)}>Xóa</button>
+                    {!isBuyNow && <button type="button" className="store-text-button" disabled={loading} onClick={() => props.onQuantity(item.variantId, -item.quantity)}>Xóa</button>}
                   </div>
                 </div>
               ))}
             </section>
             {signedIn ? (
               <form id="checkout-form" className="checkout-stack" onSubmit={props.onCheckout} noValidate>
-                <section className="checkout-card">
+                <section className="store-glass checkout-card">
                   <h2>Thông tin giao hàng</h2>
                   <fieldset className="checkout-fields" disabled={loading}>
                     {([
@@ -185,35 +199,44 @@ export default function CartCheckout(props: Props) {
                     </div>
                   </fieldset>
                 </section>
-                <section className="checkout-card">
+                <section className="store-glass checkout-card">
                   <h2>Phương thức thanh toán</h2>
                   <label className="checkout-method">
                     <input type="radio" name="payment" checked={props.method === "COD"} onChange={() => props.onMethod("COD")} />
-                    <span><strong>Thanh toán khi nhận hàng (COD)</strong></span>
+                    <span>
+                      <strong>{isPreorderCheckout ? "Thanh toán khi xác nhận / nhận hàng (COD)" : "Thanh toán khi nhận hàng (COD)"}</strong>
+                      {isPreorderCheckout && <small>Thanh toán cọc 10% ({money(payableAmount)}); phần còn lại {money(remainingAmount)} thanh toán khi nhận hàng.</small>}
+                    </span>
                   </label>
                   <label className="checkout-method">
                     <input type="radio" name="payment" checked={props.method === "VIETQR"} disabled={!props.vietqrAvailable} onChange={() => props.onMethod("VIETQR")} />
-                    <span><strong>Chuyển khoản qua VietQR</strong><small>{props.vietqrAvailable ? "Sau khi đặt hàng, quét mã QR có sẵn số tiền và nội dung chuyển khoản." : "Khả dụng sau khi cửa hàng thiết lập tài khoản nhận tiền."}</small></span>
+                    <span><strong>{isPreorderCheckout ? "Chuyển khoản đặt cọc 10% qua VietQR" : "Chuyển khoản qua VietQR"}</strong><small>{props.vietqrAvailable ? (isPreorderCheckout ? `Quét mã QR chuyển khoản trước 10% (${money(payableAmount)}); phần còn lại ${money(remainingAmount)} thanh toán khi nhận hàng.` : "Sau khi đặt hàng, quét mã QR có sẵn số tiền và nội dung chuyển khoản.") : "Khả dụng sau khi cửa hàng thiết lập tài khoản nhận tiền."}</small></span>
                   </label>
                 </section>
               </form>
-            ) : <section className="checkout-card"><h2>Thông tin giao hàng</h2><p>Đăng nhập để nhập địa chỉ và theo dõi đơn hàng.</p></section>}
+            ) : <section className="store-glass checkout-card"><h2>Thông tin giao hàng</h2><p>Đăng nhập để nhập địa chỉ và theo dõi đơn hàng.</p></section>}
           </div>
-          <aside className="checkout-card checkout-summary">
+          <aside className="store-glass checkout-card checkout-summary">
             <h2>Tóm tắt đơn hàng</h2>
             <VoucherPicker key={token ?? "guest"} token={token} subtotal={props.subtotal} applied={props.appliedCode}
               error={props.promoError} busy={loading || props.applyingCode} onSelect={props.onApply} onSignIn={props.onSignIn} />
             <dl>
-              <div><dt>Tạm tính</dt><dd>{money(props.subtotal)}</dd></div>
+              <div><dt>{isPreorderCheckout ? "Giá trị sản phẩm" : "Tạm tính"}</dt><dd>{money(props.subtotal)}</dd></div>
               {props.appliedCode && <div><dt>Giảm giá {props.appliedCode}<button type="button" disabled={loading} className="store-text-button" onClick={props.onRemoveCode}>Bỏ mã</button></dt><dd>−{money(props.discount)}</dd></div>}
-              <div className="checkout-total"><dt>Tổng thanh toán</dt><dd>{money(props.subtotal - props.discount)}</dd></div>
+              {isPreorderCheckout ? <>
+                {props.discount > 0 && <div><dt>Tổng giá trị sau giảm</dt><dd>{money(fullTotal)}</dd></div>}
+                <div className="checkout-total"><dt>Thanh toán đặt trước (10%)</dt><dd>{money(payableAmount)}</dd></div>
+                <div><dt>Còn lại khi nhận hàng (90%)</dt><dd>{money(remainingAmount)}</dd></div>
+              </> : (
+                <div className="checkout-total"><dt>Tổng thanh toán</dt><dd>{money(fullTotal)}</dd></div>
+              )}
             </dl>
             {props.error && <div className="checkout-field-error" role="alert">
               <p>{props.error}</p>
-              {props.needsRefresh && <button type="button" disabled={loading} className="store-text-button" onClick={props.onRefresh}>Cập nhật giỏ hàng</button>}
+              {props.needsRefresh && <button type="button" disabled={loading} className="store-text-button" onClick={props.onRefresh}>{isBuyNow ? "Cập nhật giá & tồn kho" : "Cập nhật giỏ hàng"}</button>}
             </div>}
-            {signedIn ? <button type="submit" form="checkout-form" disabled={loading || props.applyingCode || locating} className="checkout-primary">{loading ? "Đang xử lý…" : props.method === "VIETQR" ? "Đặt hàng và nhận mã QR" : "Đặt hàng ngay"}</button>
-              : <button type="button" className="checkout-primary" onClick={props.onSignIn}>Đăng nhập để đặt hàng</button>}
+            {signedIn ? <button type="submit" form="checkout-form" disabled={loading || props.applyingCode || locating} className="checkout-primary">{loading ? "Đang xử lý…" : isPreorderCheckout ? (props.method === "VIETQR" ? "Xác nhận đặt trước & nhận mã QR" : "Xác nhận đặt trước") : (props.method === "VIETQR" ? "Đặt hàng và nhận mã QR" : "Đặt hàng ngay")}</button>
+              : <button type="button" className="checkout-primary" onClick={props.onSignIn}>{isPreorderCheckout ? "Đăng nhập để đặt trước" : "Đăng nhập để đặt hàng"}</button>}
           </aside>
         </div>
       )}

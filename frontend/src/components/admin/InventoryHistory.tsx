@@ -7,7 +7,7 @@ const outcomes: Record<string, string> = {
   OUT_OF_STOCK: "Hết hàng", REJECTED: "Bị từ chối", ERROR: "Lỗi xử lý",
 };
 const reasons: Record<string, string> = {
-  ORDER_PLACED: "Đặt đơn", ORDER_CANCELLED: "Hủy đơn", ADMIN_ADJUSTMENT: "Điều chỉnh kho",
+  ORDER_PLACED: "Đặt đơn", ORDER_RETURNED: "Nhận hàng trả", ORDER_CANCELLED: "Hủy đơn", ADMIN_ADJUSTMENT: "Điều chỉnh kho",
 };
 interface History {
   movements: { id: number; created_at: string; reason: string; previous_quantity: number; new_quantity: number;

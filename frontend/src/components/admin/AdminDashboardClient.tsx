@@ -1,11 +1,14 @@
 "use client";
 
-import React, { useEffect, useState, useCallback, useRef } from "react";
-import Link from "next/link";
+import React, { useEffect, useState, useCallback, useId, useRef } from "react";
+import AdminHeader from "@/components/admin/AdminHeader";
 import { useRouter } from "next/navigation";
 
 import GalleryFields from "@/components/admin/GalleryFields";
+import { cancellationLabels, orderStatusLabels } from "@/lib/orderStatus";
+import OrderReturnPanel from "@/components/OrderReturnPanel";
 import AdminVouchers from "@/components/admin/AdminVouchers";
+import AdminReviews from "@/components/admin/AdminReviews";
 import BusinessDashboard from "@/components/admin/BusinessDashboard";
 import { adminTabUrls, type AdminTab } from "@/components/admin/adminTabs";
 import InventoryHistory from "@/components/admin/InventoryHistory";
@@ -15,13 +18,31 @@ import { deliveryMapUrl, formatShippingAddress } from "@/lib/shipping";
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "";
 const orderFilters = [
   { value: "", label: "Tất cả" },
-  { value: "PENDING", label: "PENDING" },
-  { value: "CONFIRMED", label: "CONFIRMED" },
-  { value: "SHIPPING", label: "SHIPPING" },
-  { value: "COMPLETED", label: "COMPLETED" },
-  { value: "CANCELLED", label: "CANCELLED" },
+  ...Object.entries(orderStatusLabels).map(([value, label]) => ({ value, label })),
+  { value: "RETURNS_OPEN", label: "Trả hàng chờ xử lý" },
+  { value: "CANCEL_REQUEST", label: cancellationLabels.REQUESTED },
+  { value: "PREORDER", label: "Đơn đặt trước" },
   { value: "VIETQR_PAID", label: "Đã thanh toán qua VietQR" },
 ];
+
+const lowStockLimit = 5;
+const stockLabels = { available: "Còn hàng", low: "Sắp hết hàng", empty: "Hết hàng" };
+function stockState(quantity: number): keyof typeof stockLabels {
+  if (quantity <= 0) return "empty";
+  return quantity <= lowStockLimit ? "low" : "available";
+}
+
+function PhoneSeriesField({ value, brandId, products, onChange }: {
+  value: string; brandId: number; products: { brand_id: number; model_series?: string | null }[]; onChange: (value: string) => void;
+}) {
+  const listId = useId();
+  const series = new Set(products.flatMap((p) => p.brand_id === brandId && p.model_series ? [p.model_series] : []));
+  return <label className="block text-sm font-semibold">Dòng máy
+    <input value={value} maxLength={100} placeholder="Ví dụ: Galaxy S24" list={listId}
+      onChange={(event) => onChange(event.target.value)} className="mt-1 block w-full rounded-lg border px-3 py-2" />
+    <datalist id={listId}>{Array.from(series, (name) => <option key={name} value={name} />)}</datalist>
+  </label>;
+}
 
 interface DashboardData {
   summary: {
@@ -64,9 +85,9 @@ interface DashboardData {
 interface AdminProps {
   activeTab: AdminTab;
   jwtAdminToken: string;
-  adminName?: string;
-  adminEmail?: string;
-  onLogout?: () => void;
+  adminName: string;
+  adminEmail: string;
+  onLogout: () => void;
 }
 
 const ALGO_BADGE_CONFIG: Record<
@@ -93,17 +114,22 @@ const ALGO_BADGE_CONFIG: Record<
 export default function AdminDashboardClient({
   activeTab: subTab,
   jwtAdminToken,
+  adminName,
+  adminEmail,
   onLogout,
 }: AdminProps) {
   const router = useRouter();
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [accessDeniedMsg, setAccessDeniedMsg] = useState<string>("");
+  const [retraining, setRetraining] = useState(false);
   const [toastMsg, setToastMsg] = useState<string>("");
 
   // Products & Compatibility state
   const [adminProducts, setAdminProducts] = useState<any[]>([]);
   const [inventoryRevision, setInventoryRevision] = useState(0);
+  const [stockFilter, setStockFilter] = useState("");
+  const visibleProducts = adminProducts.filter((item) => !stockFilter || stockState(item.total_stock) === stockFilter);
   const [brands, setBrands] = useState<any[]>([]);
   const [categories, setCategories] = useState<any[]>([]);
   const [showAddModal, setShowAddModal] = useState<boolean>(false);
@@ -135,6 +161,7 @@ export default function AdminDashboardClient({
   // New Product form
   const [newProd, setNewProd] = useState({
     name: "",
+    model_series: "",
     description: "",
     gallery: [] as GalleryImage[],
     slug: "",
@@ -157,6 +184,7 @@ export default function AdminDashboardClient({
   const [paymentReference, setPaymentReference] = useState("");
   const [savingPayment, setSavingPayment] = useState(false);
   const [orderStatusFilter, setOrderStatusFilter] = useState<string>("");
+  const [reviewingOrder, setReviewingOrder] = useState<number | null>(null);
   const orderRequestVersion = useRef(0);
 
   // Users & Per-User AI state
@@ -245,6 +273,10 @@ export default function AdminDashboardClient({
     try {
       const q = orderStatusFilter === "VIETQR_PAID"
         ? "?vietqr_paid=true"
+        : orderStatusFilter === "RETURNS_OPEN" ? "?returns_open=true"
+        : orderStatusFilter === "CANCEL_REQUEST" ? "?cancellation_pending=true"
+        : orderStatusFilter === "PREORDER"
+        ? "?preorder_only=true"
         : orderStatusFilter ? `?status_filter=${encodeURIComponent(orderStatusFilter)}` : "";
       const res = await fetch(`${API_BASE_URL}/api/v1/admin/orders${q}`, {
         headers: { Authorization: `Bearer ${jwtAdminToken}` },
@@ -299,6 +331,8 @@ export default function AdminDashboardClient({
     }).format(p);
 
   const handleRetrainAI = async () => {
+    if (retraining) return;
+    setRetraining(true);
     try {
       const res = await fetch(`${API_BASE_URL}/api/v1/admin/ai/retrain`, {
         method: "POST",
@@ -314,8 +348,10 @@ export default function AdminDashboardClient({
       } else {
         showNotice(`Lỗi: ${d.detail}`);
       }
-    } catch (e) {
-      console.error(e);
+    } catch {
+      showNotice("Không thể kết nối để huấn luyện lại mô hình AI.");
+    } finally {
+      setRetraining(false);
     }
   };
 
@@ -375,6 +411,7 @@ export default function AdminDashboardClient({
       category_id: Number(newProd.category_id),
       brand_id: Number(newProd.brand_id),
       name: newProd.name,
+      model_series: newProd.product_type === "PHONE" ? newProd.model_series.trim() || null : null,
       description: newProd.description.trim() || null,
       slug: autoSlug,
       product_type: newProd.product_type,
@@ -411,7 +448,7 @@ export default function AdminDashboardClient({
         `Đã thêm sản phẩm #${d.product_id} và tự động sinh vector TF-IDF thành công!`
       );
       setShowAddModal(false);
-      setNewProd({ ...newProd, name: "", slug: "", sku: "", description: "", gallery: [] });
+      setNewProd({ ...newProd, name: "", model_series: "", slug: "", sku: "", description: "", gallery: [] });
       fetchAdminProducts();
       fetchOverview();
     } else {
@@ -446,6 +483,7 @@ export default function AdminDashboardClient({
         },
         body: JSON.stringify({
           name: editingProduct.name,
+          model_series: editingProduct.model_series?.trim() || null,
           base_price: Number(editingProduct.base_price),
           is_active: Boolean(editingProduct.is_active),
           description: editingProduct.description?.trim() || null,
@@ -506,13 +544,33 @@ export default function AdminDashboardClient({
     const d = await res.json();
     if (res.ok) {
       showNotice(
-        `Đã chuyển đơn hàng #${orderId} sang trạng thái: ${newStatus}`
+        `Đã chuyển đơn hàng #${orderId} sang trạng thái ${orderStatusLabels[newStatus]}`
       );
+      if (newStatus === "CANCELLED") void fetchAdminProducts();
       fetchAdminOrders();
       fetchOverview();
       fetchUsersRBAC();
     } else {
       showNotice(`Lỗi: ${d.detail}`);
+    }
+  };
+
+  const reviewCancellation = async (orderId: number, requestId: string, decision: "APPROVED" | "REJECTED") => {
+    setReviewingOrder(orderId);
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/v1/admin/orders/${orderId}/cancellation`, {
+        method: "PATCH", headers: { Authorization: `Bearer ${jwtAdminToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ request_id: requestId, decision }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || "Không thể xử lý yêu cầu hủy.");
+      showNotice(cancellationLabels[decision]);
+      if (decision === "APPROVED") void fetchAdminProducts();
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "Không thể xử lý yêu cầu hủy.");
+    } finally {
+      await fetchAdminOrders();
+      setReviewingOrder(null);
     }
   };
 
@@ -577,27 +635,29 @@ export default function AdminDashboardClient({
     }
   };
 
+  const account = { name: adminName, email: adminEmail, onLogout };
   if (accessDeniedMsg) {
     return (
-      <div className="mx-auto max-w-2xl px-4 py-16">
-        <div className="rounded-3xl border-2 border-rose-200 bg-white p-8 text-center shadow-sm">
-          <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-rose-100 text-3xl text-rose-600 font-black">
-            403
-          </div>
-          <h2 className="mt-4 text-2xl font-extrabold text-slate-900">
-            Truy cập bị từ chối (RBAC Guard)
-          </h2>
-          <p className="mt-2 text-sm text-slate-600">{accessDeniedMsg}</p>
-          {onLogout && (
+      <>
+        <AdminHeader account={account} />
+        <main className="mx-auto max-w-2xl px-4 py-16">
+          <div className="rounded-3xl border-2 border-rose-200 bg-white p-8 text-center shadow-sm">
+            <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-rose-100 text-3xl text-rose-600 font-black">
+              403
+            </div>
+            <h1 className="mt-4 text-2xl font-extrabold text-slate-900">
+              Truy cập bị từ chối (RBAC Guard)
+            </h1>
+            <p className="mt-2 text-sm text-slate-600">{accessDeniedMsg}</p>
             <button
               onClick={onLogout}
               className="mt-6 rounded-xl bg-slate-900 px-5 py-2.5 text-xs font-bold text-white"
             >
               Đăng nhập lại tài khoản ADMIN
             </button>
-          )}
-        </div>
-      </div>
+          </div>
+        </main>
+      </>
     );
   }
 
@@ -614,77 +674,17 @@ export default function AdminDashboardClient({
     null;
 
   return (
-    <div className="mx-auto max-w-7xl px-4 py-6 space-y-6">
-      {/* Main Admin Navigation Bar */}
-      <div className="rounded-3xl bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 p-6 text-white shadow-lg">
-        <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="rounded-full bg-emerald-500/20 border border-emerald-400/40 px-3 py-0.5 text-xs font-extrabold text-emerald-300">
-                ● ADMIN PORTAL (/admin)
-              </span>
-              <span className="text-xs text-slate-400">
-                Hệ thống Quản trị Đơn hàng, Sản phẩm, Người dùng & Trung tâm AI
-              </span>
-            </div>
-            <h1 className="mt-2 text-2xl font-black tracking-tight">
-              Bảng Điều Khiển Quản Trị Viên & Giám Sát AI Chạy Ngầm
-            </h1>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5">
-            <button
-              onClick={handleRetrainAI}
-              className="rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-extrabold text-white shadow-sm transition hover:bg-indigo-500"
-            >
-              ⚡ Huấn luyện lại Mô hình AI (Retrain)
-            </button>
-          </div>
-        </div>
-
-        <nav aria-label="Điều hướng quản trị" className="mt-6 flex flex-wrap gap-2.5 border-t border-white/10 pt-4">
-          {([
-            {
-              id: "ai",
-              label: "🧠 Hệ thống AI & Gợi ý Ngầm theo Tài khoản",
-            },
-            {
-              id: "orders",
-              label: `📦 Quản lý Đơn hàng (${
-                adminOrders.length || data?.summary.total_orders || 0
-              })`,
-            },
-            {
-              id: "products",
-              label: `📱 Quản lý Sản phẩm & Kho (${
-                adminProducts.length || data?.summary.active_products || 12
-              })`,
-            },
-            {
-              id: "users",
-              label: `👥 Quản lý Người dùng (${usersData.users.length || 4})`,
-            },
-            { id: "vouchers", label: "Mã giảm giá" },
-            { id: "business", label: "Tổng quan kinh doanh" },
-          ] satisfies { id: AdminTab; label: string }[]).map((tab) => (
-            <Link
-              key={tab.id}
-              href={adminTabUrls[tab.id]}
-              aria-current={subTab === tab.id ? "page" : undefined}
-              className={`rounded-xl px-4 py-2.5 text-xs font-extrabold transition ${
-                subTab === tab.id
-                  ? "bg-white text-slate-900 shadow-sm"
-                  : "bg-white/10 text-slate-300 hover:bg-white/20 hover:text-white"
-              }`}
-            >
-              {tab.label}
-            </Link>
-          ))}
-        </nav>
-      </div>
-
+    <>
+      <AdminHeader activeTab={subTab} account={account} onRetrain={handleRetrainAI} retraining={retraining}
+        counts={{
+          orders: data?.summary.total_orders,
+          products: adminProducts.length || data?.summary.active_products,
+          users: usersData.users.length || undefined,
+        }} />
+      <main className="mx-auto w-full min-w-0 max-w-7xl flex-1 space-y-6 px-4 py-5">
       {subTab === "business" && <BusinessDashboard token={jwtAdminToken} />}
       {subTab === "vouchers" && <AdminVouchers token={jwtAdminToken} customers={customerAccounts.filter((customer) => customer.is_active)} />}
+      {subTab === "reviews" && <AdminReviews token={jwtAdminToken} />}
 
       {toastMsg && (
         <div className="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-bold text-emerald-800 shadow-sm flex items-center justify-between">
@@ -1064,10 +1064,7 @@ export default function AdminDashboardClient({
                 Quản lý & Xử lý Đơn hàng
               </h2>
               <p className="text-xs text-slate-500">
-                Duyệt trạng thái đơn hàng, tự động hoàn kho khi Hủy (
-                <code className="font-bold">CANCELLED</code>) và cập nhật thiết
-                bị sở hữu của khách khi Hoàn tất (
-                <code className="font-bold">COMPLETED</code>).
+                Theo dõi giao hàng, xét duyệt yêu cầu hủy và xử lý trả hàng, hoàn tiền.
               </p>
             </div>
             <div role="group" aria-label="Lọc đơn hàng" className="flex flex-wrap gap-1.5">
@@ -1091,11 +1088,27 @@ export default function AdminDashboardClient({
 
           {adminOrders.length === 0 ? (
             <div className="rounded-2xl border border-slate-200 bg-white p-12 text-center text-sm text-slate-500">
-              {orderStatusFilter === "VIETQR_PAID" ? "Chưa có đơn đã thanh toán qua VietQR." : "Chưa có đơn hàng nào ở trạng thái này."}
+              {orderStatusFilter === "PREORDER"
+                ? "Chưa có đơn đặt trước nào."
+                : orderStatusFilter === "VIETQR_PAID"
+                ? "Chưa có đơn đã thanh toán qua VietQR."
+                : "Chưa có đơn hàng nào ở trạng thái này."}
             </div>
           ) : (
             <div className="space-y-4">
-              {adminOrders.map((ord) => (
+              {adminOrders.map((ord) => {
+                const fullAmount = Number(ord.total_amount);
+                const depositAmount = ord.is_preorder
+                  ? Number(ord.deposit_amount ?? Math.round(fullAmount * 0.1))
+                  : 0;
+                const dueAmount = ord.is_preorder ? depositAmount : fullAmount;
+                const remainingAmount = Math.max(0, fullAmount - dueAmount);
+                const recipientName = ord.shipping_address?.recipient_name || ord.full_name;
+                const contactPhone = ord.shipping_address?.phone || ord.phone || "";
+                const contactEmail = ord.shipping_address?.email || ord.email || "";
+                const addressText = formatShippingAddress(ord.shipping_address);
+
+                return (
                 <div
                   key={ord.id}
                   className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"
@@ -1105,18 +1118,23 @@ export default function AdminDashboardClient({
                       <span className="font-mono text-sm font-black text-indigo-600">
                         #{ord.order_code}
                       </span>
+                      {ord.is_preorder && (
+                        <span className="ml-2 inline-block rounded bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-800">
+                          Đặt trước (Cọc 10%)
+                        </span>
+                      )}
                       <span className="ml-3 text-xs font-bold text-slate-800">
-                        Khách hàng: {ord.full_name} ({ord.email})
+                        Khách hàng: {ord.full_name}{contactPhone ? ` · ${contactPhone}` : ""} ({ord.email})
                       </span>
                       <span className="ml-3 rounded bg-slate-100 px-2 py-0.5 text-[11px] font-bold text-slate-600">
-                        Thanh toán: {ord.payment_method}
+                        Thanh toán: {ord.payment_method === "COD" ? "Khi nhận hàng" : ord.payment_method === "VIETQR" ? "VietQR" : ord.payment_method}
                       </span>
                       {ord.payment_method === "VIETQR" && (
                         <span className={`ml-2 inline-block rounded px-2 py-0.5 text-[11px] font-bold ${
                           ord.payment_status === "PAID" ? "bg-emerald-100 text-emerald-800"
                             : ord.status === "CANCELLED" ? "bg-slate-100 text-slate-600" : "bg-amber-100 text-amber-900"
                         }`}>
-                          {ord.payment_status === "PAID" ? "Đã thanh toán" : ord.status === "CANCELLED" ? "Chưa thanh toán" : "Chờ chuyển khoản"}
+                          {ord.payment_status === "REFUNDED" ? "Đã hoàn tiền" : ord.payment_status === "PAID" ? (ord.is_preorder ? "Đã cọc 10%" : "Đã thanh toán") : ord.status === "CANCELLED" ? "Chưa thanh toán" : (ord.is_preorder ? "Chờ cọc 10%" : "Chờ chuyển khoản")}
                         </span>
                       )}
                     </div>
@@ -1131,11 +1149,18 @@ export default function AdminDashboardClient({
                             : "bg-amber-100 text-amber-800"
                         }`}
                       >
-                        {ord.status}
+                        {orderStatusLabels[ord.status] ?? ord.status}
                       </span>
-                      <span className="text-base font-black text-rose-600">
-                        {formatVND(Number(ord.total_amount))}
-                      </span>
+                      <div className="text-right">
+                        <span className="text-base font-black text-rose-600">
+                          {formatVND(fullAmount)}
+                        </span>
+                        {ord.is_preorder && ord.status !== "RETURNED" && (
+                          <span className="block text-[11px] font-bold text-amber-800">
+                            Cọc 10%: {formatVND(depositAmount)} · Còn lại: {formatVND(remainingAmount)}
+                          </span>
+                        )}
+                      </div>
                     </div>
                   </div>
 
@@ -1162,16 +1187,58 @@ export default function AdminDashboardClient({
                     </div>
 
                     <div className="lg:col-span-5 flex flex-col justify-between rounded-xl bg-slate-50 p-3 text-xs">
-                      <div>
-                        <div className="font-bold text-slate-700">
-                          Thông tin giao hàng
+                      <div className="space-y-2">
+                        <div>
+                          <div className="font-bold text-slate-800">
+                            Thông tin liên hệ khách hàng
+                          </div>
+                          <div className="mt-1 space-y-0.5 break-words text-slate-700">
+                            <p>
+                              <span className="font-semibold">Người nhận:</span> {recipientName}
+                              {ord.shipping_address?.recipient_name && ord.shipping_address.recipient_name !== ord.full_name && (
+                                <span className="text-slate-500"> (Tài khoản: {ord.full_name})</span>
+                              )}
+                            </p>
+                            <p>
+                              <span className="font-semibold">Điện thoại:</span>{" "}
+                              {contactPhone ? (
+                                <a href={`tel:${contactPhone}`} className="font-bold text-indigo-700 hover:underline">
+                                  {contactPhone}
+                                </a>
+                              ) : (
+                                <span className="text-slate-400">Chưa có SĐT</span>
+                              )}
+                              {ord.phone && ord.shipping_address?.phone && ord.phone !== ord.shipping_address.phone && (
+                                <span className="text-slate-500"> · SĐT tài khoản:{" "}
+                                  <a href={`tel:${ord.phone}`} className="font-semibold text-indigo-700 hover:underline">{ord.phone}</a>
+                                </span>
+                              )}
+                            </p>
+                            <p>
+                              <span className="font-semibold">Email:</span>{" "}
+                              {contactEmail ? (
+                                <a href={`mailto:${contactEmail}`} className="font-semibold text-indigo-700 hover:underline">
+                                  {contactEmail}
+                                </a>
+                              ) : (
+                                <span className="text-slate-400">Chưa có email</span>
+                              )}
+                              {ord.email && ord.shipping_address?.email && ord.email !== ord.shipping_address.email && (
+                                <span className="text-slate-500"> · Email tài khoản:{" "}
+                                  <a href={`mailto:${ord.email}`} className="font-semibold text-indigo-700 hover:underline">{ord.email}</a>
+                                </span>
+                              )}
+                            </p>
+                          </div>
                         </div>
-                        <div className="mt-0.5 break-words text-slate-600">
-                          <p>{[ord.shipping_address?.recipient_name, ord.shipping_address?.phone].filter(Boolean).join(" · ")}</p>
-                          <p>{formatShippingAddress(ord.shipping_address)}</p>
-                          {ord.shipping_address?.email && <p>Email giao hàng {ord.shipping_address.email}</p>}
-                          {ord.shipping_address?.location && <a className="mt-1 inline-block font-semibold text-emerald-800 underline"
-                            href={deliveryMapUrl(ord.shipping_address.location)} target="_blank" rel="noopener noreferrer">Xem vị trí trên Google Maps</a>}
+
+                        <div className="border-t border-slate-200/80 pt-2">
+                          <div className="font-bold text-slate-700">Địa chỉ giao hàng</div>
+                          <div className="mt-0.5 break-words text-slate-600">
+                            <p>{addressText || "Chưa có địa chỉ giao hàng"}</p>
+                            {ord.shipping_address?.location && <a className="mt-1 inline-block font-semibold text-emerald-800 underline"
+                              href={deliveryMapUrl(ord.shipping_address.location)} target="_blank" rel="noopener noreferrer">Xem vị trí trên Google Maps</a>}
+                          </div>
                         </div>
                       </div>
 
@@ -1180,18 +1247,33 @@ export default function AdminDashboardClient({
                       {ord.payment_method === "VIETQR" && ord.paid_at && (
                         <p className="mt-1 text-sm text-slate-700">Ghi nhận lúc {new Date(ord.paid_at).toLocaleString("vi-VN", { timeZone: "Asia/Ho_Chi_Minh" })}</p>
                       )}
-                      {ord.payment_method === "VIETQR" && ord.payment_status !== "PAID" && ord.status !== "CANCELLED" && (
+                      {ord.payment_method === "VIETQR" && ord.payment_status === "UNPAID" && ord.status !== "CANCELLED" && (
                         confirmingPayment === ord.id ? (
                           <form className="mt-3 flex flex-wrap items-end gap-2" onSubmit={(event) => void handleConfirmPayment(event, ord.id)}>
                             <label className="flex flex-col gap-1 text-sm font-semibold">Mã giao dịch trên sao kê
                               <input value={paymentReference} onChange={(event) => setPaymentReference(event.target.value)} required minLength={3} maxLength={100} className="rounded-lg border border-slate-300 px-3 py-1.5" />
                             </label>
-                            <button type="submit" disabled={savingPayment} className="rounded-lg bg-emerald-700 px-3 py-2 text-sm font-bold text-white">Đã nhận {formatVND(Number(ord.total_amount))}</button>
+                            <button type="submit" disabled={savingPayment} className="rounded-lg bg-emerald-700 px-3 py-2 text-sm font-bold text-white">Đã nhận {ord.is_preorder ? "cọc " : ""}{formatVND(dueAmount)}</button>
                             <button type="button" onClick={() => setConfirmingPayment(null)} className="rounded-lg border px-3 py-2 text-sm">Đóng</button>
                           </form>
                         ) : <button type="button" onClick={() => { setConfirmingPayment(ord.id); setPaymentReference(""); }} className="mt-3 rounded-lg bg-emerald-50 px-3 py-2 text-sm font-bold text-emerald-900">Đối soát VietQR</button>
                       )}
-                      {ord.status !== "COMPLETED" &&
+                      <OrderReturnPanel order={ord} token={jwtAdminToken} admin onChange={async () => {
+                        await Promise.all([fetchAdminOrders(), fetchAdminProducts(), fetchOverview(), fetchUsersRBAC()]);
+                      }} />
+                      {ord.cancellation_status && <section className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                        <strong className="text-sm">{cancellationLabels[ord.cancellation_status]}</strong>
+                        {ord.cancellation_requested_at && <p className="mt-1 text-xs text-slate-600">Khách gửi lúc {new Date(ord.cancellation_requested_at).toLocaleString("vi-VN", { timeZone: "Asia/Ho_Chi_Minh" })}</p>}
+                        {ord.cancellation_status === "REQUESTED" && <div className="mt-2 flex flex-wrap gap-2">
+                          {ord.payment_method === "VIETQR" && ord.payment_status === "PAID"
+                            ? <p className="w-full text-sm">Đơn đã nhận chuyển khoản. Vui lòng liên hệ khách để xử lý hoàn tiền.</p>
+                            : <button type="button" disabled={reviewingOrder !== null} onClick={() => reviewCancellation(ord.id, ord.cancellation_id, "APPROVED")}
+                                className="rounded-lg bg-rose-700 px-3 py-2 text-xs font-bold text-white disabled:opacity-50">Duyệt hủy đơn</button>}
+                          <button type="button" disabled={reviewingOrder !== null} onClick={() => reviewCancellation(ord.id, ord.cancellation_id, "REJECTED")}
+                            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold disabled:opacity-50">Từ chối hủy</button>
+                        </div>}
+                      </section>}
+                      {ord.cancellation_status !== "REQUESTED" && ord.status !== "COMPLETED" && ord.status !== "RETURNED" &&
                         ord.status !== "CANCELLED" && (
                           <div className="mt-3 flex flex-wrap gap-1.5 pt-2 border-t border-slate-200">
                             {ord.status === "PENDING" && (ord.payment_method !== "VIETQR" || ord.payment_status === "PAID") && (
@@ -1231,7 +1313,7 @@ export default function AdminDashboardClient({
                               }
                               className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-rose-700"
                             >
-                              ✕ Hủy & Hoàn kho
+                              {ord.is_preorder ? "✕ Hủy đặt trước" : "✕ Hủy & Hoàn kho"}
                             </button>
                             )}
                           </div>
@@ -1239,7 +1321,8 @@ export default function AdminDashboardClient({
                     </div>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -1397,6 +1480,8 @@ export default function AdminDashboardClient({
                   </div>
                 </div>
               </div>
+              {newProd.product_type === "PHONE" && <PhoneSeriesField value={newProd.model_series ?? ""} brandId={newProd.brand_id}
+                products={adminProducts} onChange={(model_series) => setNewProd({ ...newProd, model_series })} />}
               <label className="block text-sm font-semibold">Mô tả sản phẩm
                 <textarea value={newProd.description} onChange={(event) => setNewProd({ ...newProd, description: event.target.value })} maxLength={4000} rows={3} className="mt-1 w-full rounded-lg border px-3 py-2" />
               </label>
@@ -1471,6 +1556,8 @@ export default function AdminDashboardClient({
                   />
                 </div>
               </div>
+              {editingProduct.product_type === "PHONE" && <PhoneSeriesField value={editingProduct.model_series ?? ""} brandId={editingProduct.brand_id}
+                products={adminProducts} onChange={(model_series) => setEditingProduct({ ...editingProduct, model_series })} />}
               <label className="block text-sm font-semibold">Mô tả sản phẩm
                 <span className="block text-xs font-normal text-slate-600">Bắt đầu mỗi tiêu đề mục bằng ## và xuống dòng trước phần nội dung.</span>
                 <textarea value={editingProduct.description ?? ""} onChange={(event) => setEditingProduct({ ...editingProduct, description: event.target.value })} maxLength={4000} rows={3} className="mt-1 w-full rounded-lg border px-3 py-2" />
@@ -1509,6 +1596,12 @@ export default function AdminDashboardClient({
           </div>
           {/* Products Table */}
           <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm overflow-x-auto">
+            <div role="group" aria-label="Lọc theo tồn kho" className="mb-3 flex flex-wrap items-center gap-2">
+              {[["", "Tất cả"], ...Object.entries(stockLabels)].map(([value, label]) => <button key={value} type="button"
+                onClick={() => setStockFilter(value)} aria-pressed={stockFilter === value}
+                className={`rounded-xl px-3 py-1.5 text-xs font-bold ${stockFilter === value ? "bg-slate-900 text-white" : "bg-slate-100 text-slate-700"}`}>{label}</button>)}
+            </div>
+            <p className="mb-3 text-xs text-slate-600">Sắp hết hàng khi tổng tồn các phiên bản còn từ 1 đến {lowStockLimit} sản phẩm.</p>
             <table className="w-full text-left text-xs text-slate-600">
               <thead className="bg-slate-50 uppercase text-slate-400 border-b border-slate-200">
                 <tr>
@@ -1522,7 +1615,8 @@ export default function AdminDashboardClient({
                 </tr>
               </thead>
               <tbody>
-                {adminProducts.map((p) => (
+                {visibleProducts.length === 0 && <tr><td colSpan={7} className="p-4 text-center">Không có sản phẩm phù hợp.</td></tr>}
+                {visibleProducts.map((p) => (
                   <tr
                     key={p.id}
                     className="border-b border-slate-100 hover:bg-slate-50/60"
@@ -1540,25 +1634,19 @@ export default function AdminDashboardClient({
                       </span>{" "}
                       •{" "}
                       <span className="rounded bg-slate-100 px-2 py-0.5 text-[10px] font-bold">
-                        {p.product_type}
+                        {p.product_type === "PHONE" ? "Điện thoại" : "Phụ kiện"}
                       </span>
                     </td>
                     <td className="p-3 font-extrabold text-rose-600">
                       {formatVND(Number(p.base_price))}
                     </td>
-                    <td className="p-3 font-bold text-slate-800">
-                      {p.total_stock} SP
-                    </td>
+                    <td className="p-3 font-bold text-slate-800">{p.total_stock}</td>
                     <td className="p-3">
-                      <span
-                        className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
-                          p.is_active
-                            ? "bg-emerald-100 text-emerald-800"
-                            : "bg-slate-200 text-slate-600"
-                        }`}
-                      >
-                        {p.is_active ? "Đang bán" : "Đã ẩn"}
-                      </span>
+                      <span className={`inline-block whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-bold ${
+                        p.total_stock === 0 ? "bg-rose-100 text-rose-800" : p.total_stock <= lowStockLimit
+                          ? "bg-amber-100 text-amber-900" : "bg-emerald-100 text-emerald-800"
+                      }`}>{stockLabels[stockState(p.total_stock)]}</span>
+                      <span className="mt-1 block text-[11px] text-slate-600">{p.is_active ? "Đang bán" : "Đã ẩn"}</span>
                     </td>
                     <td className="p-3 text-right space-x-1.5">
                       <button
@@ -1842,6 +1930,7 @@ export default function AdminDashboardClient({
           </div>
         </div>
       )}
-    </div>
+      </main>
+    </>
   );
 }

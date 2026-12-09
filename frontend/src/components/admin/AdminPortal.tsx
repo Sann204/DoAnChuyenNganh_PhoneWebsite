@@ -1,11 +1,26 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import Link from "next/link";
+import AdminHeader from "@/components/admin/AdminHeader";
 import AdminDashboardClient from "@/components/admin/AdminDashboardClient";
 import type { AdminTab } from "@/components/admin/adminTabs";
+import { shippingHints, validEmail } from "@/lib/shipping";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "";
+
+function formatAuthDetail(detail: unknown, fallback: string): string {
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    const first = detail[0];
+    if (typeof first?.msg === "string" && first.msg.startsWith("Value error, ")) {
+      return first.msg.slice("Value error, ".length);
+    }
+    const loc = Array.isArray(first?.loc) ? first.loc[first.loc.length - 1] : "";
+    if (loc === "email") return shippingHints.email;
+    if (loc === "password") return "Vui lòng nhập mật khẩu hợp lệ.";
+  }
+  return fallback;
+}
 
 interface AdminSession {
   userId: string;
@@ -46,16 +61,24 @@ export default function AdminPortal({ activeTab }: { activeTab: AdminTab }) {
   const handleAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError("");
+    if (!validEmail(email)) {
+      setAuthError(shippingHints.email);
+      return;
+    }
+    if (!password) {
+      setAuthError("Vui lòng nhập mật khẩu.");
+      return;
+    }
     setLoading(true);
     try {
       const res = await fetch(`${API_BASE_URL}/api/v1/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, password }),
+        body: JSON.stringify({ email: email.trim(), password }),
       });
       const d = await res.json();
       if (!res.ok) {
-        setAuthError(d.detail || "Đăng nhập thất bại");
+        setAuthError(formatAuthDetail(d.detail, "Đăng nhập thất bại"));
         return;
       }
 
@@ -92,62 +115,12 @@ export default function AdminPortal({ activeTab }: { activeTab: AdminTab }) {
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-100">
-      {/* Dedicated Admin Header */}
-      <header id="admin-header" className="sticky top-0 z-30 border-b border-slate-800 bg-slate-950 text-white shadow-md">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-4 py-3.5">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500 font-black text-slate-950 shadow-sm">
-              AD
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="text-base font-black tracking-tight">
-                  PhoneStore Admin Center
-                </span>
-                <span className="rounded bg-emerald-500/20 border border-emerald-400/40 px-2 py-0.5 text-[10px] font-extrabold text-emerald-300">
-                  /admin
-                </span>
-              </div>
-              <p className="text-[11px] text-slate-400">
-                Trang Quản trị độc lập — Đơn hàng • Sản phẩm • Người dùng • AI
-                Engine
-              </p>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-3">
-            <Link
-              href="/"
-              className="rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs font-bold text-slate-200 hover:bg-slate-800"
-            >
-              🏪 Mở Trang Người Dùng (/) →
-            </Link>
-
-            {adminSession && (
-              <div className="flex items-center gap-2 rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs">
-                <div>
-                  <div className="font-bold text-white leading-none">
-                    {adminSession.fullName}
-                  </div>
-                  <div className="mt-0.5 text-[10px] font-semibold text-emerald-400">
-                    {adminSession.email}
-                  </div>
-                </div>
-                <button
-                  onClick={handleLogout}
-                  className="ml-2 rounded-lg bg-rose-600/20 px-2.5 py-1 text-[11px] font-bold text-rose-300 hover:bg-rose-600/30"
-                >
-                  Đăng xuất
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-      </header>
-
-      {/* Main Content: Either Admin Login Gate or Admin Dashboard */}
-      <main className="flex-1">
-        {!adminSession ? (
+      {adminSession ? (
+        <AdminDashboardClient activeTab={activeTab} jwtAdminToken={adminSession.token}
+          adminName={adminSession.fullName} adminEmail={adminSession.email} onLogout={handleLogout} />
+      ) : <>
+        <AdminHeader />
+        <main className="flex-1">
           <div className="mx-auto max-w-md px-4 py-16">
             <div className="rounded-3xl border border-slate-200 bg-white p-8 shadow-xl space-y-5">
               <div className="text-center">
@@ -206,16 +179,8 @@ export default function AdminPortal({ activeTab }: { activeTab: AdminTab }) {
               </form>
             </div>
           </div>
-        ) : (
-          <AdminDashboardClient
-            activeTab={activeTab}
-            jwtAdminToken={adminSession.token}
-            adminName={adminSession.fullName}
-            adminEmail={adminSession.email}
-            onLogout={handleLogout}
-          />
-        )}
-      </main>
+        </main>
+      </>}
     </div>
   );
 }

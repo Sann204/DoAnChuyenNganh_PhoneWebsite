@@ -14,6 +14,13 @@ router = APIRouter(prefix="/api/v1/admin", tags=["Business and Inventory"], depe
 VIETNAM_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
 
+COMPLETED_IN_PERIOD = """
+    o.status = 'COMPLETED'
+    AND COALESCE(o.completed_at, o.created_at) >= (CAST(:start AS timestamp) AT TIME ZONE 'Asia/Ho_Chi_Minh')
+    AND COALESCE(o.completed_at, o.created_at) < ((CAST(:end AS date) + 1)::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh')
+"""
+
+
 def report_period(start: date | None, end: date | None):
     end = end or datetime.now(VIETNAM_TZ).date()
     start = start or date.fromordinal(max(1, end.toordinal() - 29))
@@ -23,7 +30,7 @@ def report_period(start: date | None, end: date | None):
 
 
 def daily_business_totals(db: Session, params: dict):
-    return db.execute(text("""
+    return db.execute(text(f"""
         WITH dates AS (
             SELECT CAST(day AS date) AS day
             FROM generate_series(CAST(:start AS date), CAST(:end AS date), interval '1 day') AS day
@@ -38,9 +45,7 @@ def daily_business_totals(db: Session, params: dict):
             SELECT (COALESCE(o.completed_at, o.created_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::date AS day,
                    o.id, o.total_amount, o.discount_amount
             FROM orders o
-            WHERE o.status = 'COMPLETED'
-              AND COALESCE(o.completed_at, o.created_at) >= (CAST(:start AS timestamp) AT TIME ZONE 'Asia/Ho_Chi_Minh')
-              AND COALESCE(o.completed_at, o.created_at) < ((CAST(:end AS date) + 1)::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh')
+            WHERE {COMPLETED_IN_PERIOD}
         ), sales_by_day AS (
             SELECT c.day, COUNT(*) AS completed_orders, SUM(c.total_amount) AS revenue,
                    SUM(c.discount_amount) AS discounts
@@ -84,10 +89,40 @@ def business_summary(
         FROM operating_expenses WHERE expense_date BETWEEN :start AND :end
         ORDER BY expense_date DESC, id DESC LIMIT 50
     """), params).mappings().all()
+    sales = db.execute(text(f"""
+        WITH sold AS (
+            SELECT p.product_type, p.id AS product_id, p.name, b.name AS brand,
+                   CASE WHEN p.product_type = 'ACCESSORY' THEN c.name
+                        WHEN p.model_series IS NULL THEN 'Chưa phân dòng'
+                        WHEN starts_with(lower(p.model_series), lower(b.name) || ' ') THEN p.model_series
+                        ELSE b.name || ' ' || p.model_series END AS family,
+                   i.quantity, o.id AS order_id
+            FROM orders o JOIN order_items i ON i.order_id = o.id JOIN products p ON p.id = i.product_id
+            JOIN brands b ON b.id = p.brand_id JOIN categories c ON c.id = p.category_id
+            WHERE {COMPLETED_IN_PERIOD}
+        ), totals AS (
+            SELECT product_type, product_id, COALESCE(name, brand, family) AS name,
+                   CASE WHEN GROUPING(product_id) = 0 THEN 'model'
+                        WHEN GROUPING(brand) = 0 THEN 'brand' ELSE 'family' END AS dimension,
+                   SUM(quantity) AS units, COUNT(DISTINCT order_id) AS order_count
+            FROM sold GROUP BY GROUPING SETS (
+                (product_type, product_id, name), (product_type, brand), (product_type, family)
+            )
+        ), ranked AS (
+            SELECT totals.*, ROW_NUMBER() OVER (
+                PARTITION BY product_type, dimension ORDER BY units DESC, order_count DESC, product_id, name
+            ) AS rank FROM totals
+        )
+        SELECT * FROM ranked WHERE dimension <> 'model' OR rank <= 5
+        ORDER BY product_type, dimension, rank
+    """), params).mappings().all()
+    best_sellers = [row for row in sales if row["dimension"] == "model"]
+    sales_breakdown = [row for row in sales if row["dimension"] != "model"]
     summary = {field: sum(row[field] for row in days)
                for field in ("placed_orders", "completed_orders", "revenue", "discounts", "units", "expenses")}
     return {"start": start, "end": end, "summary": summary, "daily": days,
-            "expense_categories": categories, "recent_expenses": expenses}
+            "expense_categories": categories, "recent_expenses": expenses, "best_sellers": best_sellers,
+            "sales_breakdown": sales_breakdown}
 
 
 @router.get("/business/export")

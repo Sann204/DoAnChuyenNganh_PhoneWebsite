@@ -1,36 +1,136 @@
 from datetime import date
 from decimal import Decimal
+import re
 from typing import Annotated, List, Optional, Dict, Any, Literal
+import unicodedata
 from urllib.parse import urlsplit
 from uuid import UUID
-from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, Field, StrictInt, StringConstraints, field_validator, model_validator
 
 SessionId = Annotated[str, StringConstraints(min_length=5, max_length=100)]
-CustomerName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=100)]
-VietnamPhone = Annotated[str, StringConstraints(pattern=r"^(0[0-9]{9}|\+84[0-9]{9})$")]
 DeliveryAddress = Annotated[str, StringConstraints(strip_whitespace=True, min_length=8, max_length=500)]
 
-def normalize_phone(value):
-    return value.strip().replace(" ", "").replace("-", "") if isinstance(value, str) else value
+EMAIL_PATTERN = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9._%+-]{0,62}[A-Za-z0-9])?@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}$"
+)
+VN_MOBILE_PATTERN = re.compile(r"^(?:0[35789][0-9]{8}|\+84[35789][0-9]{8})$")
 
-Email = Annotated[str, StringConstraints(strip_whitespace=True, max_length=150,
-                                        pattern=r"^[^\s@]+@[^\s@]+\.[^\s@]+$")]
+
+def _validate_person_name(value: str) -> str:
+    cleaned = " ".join(value.split())
+    if len(cleaned) < 2 or len(cleaned) > 100:
+        raise ValueError("Họ và tên phải từ 2 đến 100 ký tự.")
+    if any(ch.isdigit() or ch.isnumeric() for ch in cleaned):
+        raise ValueError("Họ và tên không được chứa chữ số.")
+    letter_count = 0
+    for idx, ch in enumerate(cleaned):
+        cat = unicodedata.category(ch)
+        if cat.startswith("L"):
+            letter_count += 1
+        elif ch == " ":
+            continue
+        elif (
+            ch in ("'", "’", "-")
+            and 0 < idx < len(cleaned) - 1
+            and unicodedata.category(cleaned[idx - 1]).startswith("L")
+            and unicodedata.category(cleaned[idx + 1]).startswith("L")
+        ):
+            continue
+        else:
+            raise ValueError("Họ và tên chỉ được chứa chữ cái và khoảng trắng.")
+    if letter_count < 2:
+        raise ValueError("Họ và tên phải có ít nhất 2 chữ cái.")
+    return cleaned
+
+
+def _validate_email(value: str) -> str:
+    local, _, domain = value.partition("@")
+    if not local or not domain or len(local) > 64 or len(domain) > 253 or ".." in local:
+        raise ValueError("Email không đúng định dạng, ví dụ ten@gmail.com.")
+    if not EMAIL_PATTERN.fullmatch(value):
+        raise ValueError("Email không đúng định dạng, ví dụ ten@gmail.com.")
+    return value
+
+
+def _validate_new_password(value: str) -> str:
+    if len(value) < 8 or len(value) > 128 or len(value.strip()) < 8:
+        raise ValueError("Mật khẩu phải từ 8 đến 128 ký tự và không chỉ chứa khoảng trắng.")
+    return value
+
+
+def normalize_phone(value):
+    if not isinstance(value, str):
+        return value
+    cleaned = re.sub(r"[\s().-]", "", value.strip())
+    if VN_MOBILE_PATTERN.fullmatch(cleaned) and cleaned.startswith("+84"):
+        return "0" + cleaned[3:]
+    return cleaned
+
+
+def normalize_optional_phone(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = normalize_phone(value)
+        return cleaned or None
+    return value
+
+
+def normalize_optional_text(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned or None
+    return value
+
+
+CustomerName = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=2, max_length=100),
+    AfterValidator(_validate_person_name),
+]
+VietnamPhone = Annotated[str, StringConstraints(pattern=r"^0[35789][0-9]{8}$")]
+Email = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, max_length=150),
+    AfterValidator(_validate_email),
+]
+NewPassword = Annotated[
+    str,
+    StringConstraints(min_length=8, max_length=128),
+    AfterValidator(_validate_new_password),
+]
+
 
 class LoginRequest(BaseModel):
     email: Email
     password: str = Field(..., min_length=1, max_length=128)
     session_id: Optional[SessionId] = None
 
+
 class DemoLoginRequest(BaseModel):
     session_id: Optional[SessionId] = None
+
 
 class RegisterRequest(BaseModel):
     full_name: CustomerName
     email: Email
     phone: Optional[VietnamPhone] = None
-    _normalize_phone = field_validator("phone", mode="before")(normalize_phone)
-    password: str = Field(..., min_length=8, max_length=128)
+    _normalize_phone = field_validator("phone", mode="before")(normalize_optional_phone)
+    password: NewPassword
     session_id: Optional[SessionId] = None
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: Email
+    old_password: str = Field(..., min_length=1, max_length=128)
+    new_password: NewPassword
+
+
+class ChangePasswordRequest(BaseModel):
+    old_password: str = Field(..., min_length=1, max_length=128)
+    new_password: NewPassword
 
 class BehaviorEventCreate(BaseModel):
     user_id: Optional[str] = None
@@ -70,7 +170,11 @@ class ProductVariantCreate(BaseModel):
     image_url: str = Field("", max_length=2048)
     gallery_images: List[GalleryImage] = Field(default_factory=list, max_length=6)
 
+PhoneSeries = Annotated[str, StringConstraints(strip_whitespace=True, max_length=100)]
+
+
 class ProductCreate(BaseModel):
+    model_series: PhoneSeries | None = None
     category_id: int
     brand_id: int
     name: str = Field(..., min_length=3, max_length=255)
@@ -93,6 +197,7 @@ class ProductCreate(BaseModel):
         return raw_soup.lower()
 
 class ProductUpdate(BaseModel):
+    model_series: PhoneSeries | None = None
     category_id: Optional[int] = None
     brand_id: Optional[int] = None
     name: Optional[str] = None
@@ -151,11 +256,13 @@ class ProfileUpdate(BaseModel):
     full_name: CustomerName
     phone: Optional[VietnamPhone] = None
     address: Optional[DeliveryAddress] = None
-    _normalize_phone = field_validator("phone", mode="before")(normalize_phone)
+    _normalize_phone = field_validator("phone", mode="before")(normalize_optional_phone)
+    _normalize_address = field_validator("address", mode="before")(normalize_optional_text)
 
 class CheckoutItems(BaseModel):
     items: List[OrderItemInput] = Field(..., min_length=1, max_length=50)
     promo_code: Optional[Annotated[str, StringConstraints(strip_whitespace=True, to_upper=True, pattern=r"^[A-Za-z0-9-]{1,24}$")]] = None
+    is_preorder: bool = False
 
 
 class VoucherTerms(BaseModel):
@@ -199,6 +306,39 @@ class SepayTransfer(BaseModel):
     content: str = Field(max_length=1024)
 
 
+class CancellationReview(BaseModel):
+    request_id: UUID
+    decision: Literal["APPROVED", "REJECTED"]
+
+
+ReturnNote = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+
+
+class OrderReturnRequest(BaseModel):
+    reason: ReturnNote
+
+
+class ApproveReturn(BaseModel):
+    status: Literal["APPROVED"]
+
+
+class RejectReturn(BaseModel):
+    status: Literal["REJECTED"]
+    note: ReturnNote
+
+
+class ReceiveReturn(BaseModel):
+    status: Literal["RECEIVED"]
+    restock: bool
+
+
+class RecordRefund(BaseModel):
+    status: Literal["REFUNDED"]
+    reference: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=100)]
+    # VietQR only reconciles the deposit on a preorder. The balance may have been collected on delivery.
+    balance_collected: bool = False
+
+
 class OrderStatusUpdate(BaseModel):
     status: Literal["PENDING", "CONFIRMED", "SHIPPING", "COMPLETED", "CANCELLED"]
 
@@ -208,3 +348,42 @@ class OperatingExpenseInput(BaseModel):
     category: Literal["COGS", "PAYROLL", "RENT", "SHIPPING", "MARKETING", "UTILITIES", "PLATFORM", "OTHER"]
     title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=160)]
     amount: Decimal = Field(gt=0, max_digits=14, decimal_places=2)
+
+
+def _clean_optional_comment(value):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Nội dung bình luận không hợp lệ")
+    cleaned = value.strip()
+    return cleaned or None
+
+
+class ReviewCreate(BaseModel):
+    rating: StrictInt = Field(..., ge=1, le=5)
+    comment: Optional[str] = Field(None, max_length=1500)
+    variant_id: Optional[int] = Field(None, gt=0)
+    _normalize_comment = field_validator("comment", mode="before")(_clean_optional_comment)
+
+
+class ReviewUpdate(BaseModel):
+    rating: StrictInt = Field(..., ge=1, le=5)
+    comment: Optional[str] = Field(None, max_length=1500)
+    variant_id: Optional[int] = Field(None, gt=0)
+    _normalize_comment = field_validator("comment", mode="before")(_clean_optional_comment)
+
+
+class ProductCommentCreate(BaseModel):
+    content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=1500)]
+    parent_id: Optional[int] = Field(None, gt=0)
+    review_id: Optional[int] = Field(None, gt=0)
+
+    @model_validator(mode="after")
+    def validate_target(self):
+        if self.parent_id is not None and self.review_id is not None:
+            raise ValueError("Chỉ được phản hồi một đánh giá hoặc một bình luận.")
+        return self
+
+
+class ProductCommentUpdate(BaseModel):
+    content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=1500)]

@@ -6,8 +6,10 @@ import {
 } from "@/hooks/useBehaviorTracker";
 import ProductVisual from "@/components/product/ProductVisual";
 import ProductGallery from "@/components/product/ProductGallery";
+import ProductReviewsSection, { type ReviewSectionTab } from "@/components/product/ProductReviewsSection";
 import { variantGallery, type GalleryImage } from "@/components/product/gallery";
-import { variantName } from "@/components/product/variantName";
+import VariantSelector, { preferredVariant } from "./VariantSelector";
+import { storageLabel, variantName } from "@/components/product/variantName";
 
 export interface VariantInfo {
   id: number;
@@ -53,6 +55,7 @@ interface ProductDetailProps {
     brand_name?: string;
     category_name?: string;
     avg_rating?: number;
+    review_count?: number;
     variants?: VariantInfo[];
   };
   compatibleItems: CompatibleItem[];
@@ -63,10 +66,19 @@ interface ProductDetailProps {
     quantity?: number,
     openDrawer?: boolean
   ) => Promise<boolean>;
+  onBuyNow?: (
+    productId: number,
+    variant?: VariantInfo,
+    quantity?: number
+  ) => Promise<boolean>;
   onSelectProduct?: (productId: number) => void;
+  initialVariantId?: number;
+  onVariantChange?: (variant: VariantInfo) => void;
   onToggleCompare?: (product: any) => void;
   onToggleWishlist?: (productId: number) => void;
   isWishlisted?: boolean;
+  onRequireAuth?: () => void;
+  onRatingUpdated?: (productId: number, avgRating: number, reviewCount: number) => void;
 }
 
 const SPEC_LABELS: Record<string, string> = {
@@ -87,6 +99,45 @@ const SPEC_LABELS: Record<string, string> = {
   tech: "Công nghệ bán dẫn",
   anc: "Chống ồn chủ động (ANC)",
   ecosystem: "Hệ sinh thái tối ưu",
+};
+
+const WARRANTY_POLICIES: Record<"PHONE" | "ACCESSORY", Array<{ title: string; detail: string }>> = {
+  PHONE: [
+    {
+      title: "Bảo hành chính hãng 12 tháng",
+      detail: "Tiếp nhận theo mã đơn hàng và số IMEI tại trung tâm bảo hành ủy quyền.",
+    },
+    {
+      title: "Lỗi 1 đổi 1 trong 30 ngày đầu",
+      detail: "Đổi máy mới cùng phiên bản nếu phát sinh lỗi phần cứng từ nhà sản xuất.",
+    },
+    {
+      title: "Kiểm tra máy khi nhận hàng",
+      detail: "Mở kiểm tra ngoại quan và phụ kiện trước khi thanh toán COD hoặc đối soát VietQR.",
+    },
+    {
+      title: "Hộp và phụ kiện chuẩn hãng",
+      detail: "Sản phẩm nguyên seal, đầy đủ phụ kiện theo tiêu chuẩn công bố của nhà sản xuất.",
+    },
+  ],
+  ACCESSORY: [
+    {
+      title: "Bảo hành chính hãng 12 tháng",
+      detail: "Áp dụng theo mã đơn hàng đối với lỗi kỹ thuật từ nhà sản xuất.",
+    },
+    {
+      title: "1 đổi 1 trong 30 ngày đầu",
+      detail: "Hỗ trợ đổi mới nhanh nếu phụ kiện gặp lỗi hoặc không đúng thông số tương thích.",
+    },
+    {
+      title: "Kiểm tra hàng trước khi nhận",
+      detail: "Được kiểm tra tem, mẫu mã và tình trạng nguyên vẹn khi giao nhận.",
+    },
+    {
+      title: "Tư vấn đúng chuẩn tương thích",
+      detail: "Đối chiếu chuẩn kết nối, công suất sạc và kích thước máy trước khi giao.",
+    },
+  ],
 };
 
 function specValue(value: unknown) {
@@ -113,16 +164,30 @@ export default function ProductDetailClient({
   jwtToken,
   compatibleItems,
   onAddToCart,
+  onBuyNow,
   onSelectProduct,
   onToggleCompare,
   onToggleWishlist,
   isWishlisted = false,
+  initialVariantId,
+  onVariantChange,
+  onRequireAuth,
+  onRatingUpdated,
 }: ProductDetailProps) {
   const variants = product.variants ?? [];
-  const [selectedVariant, setSelectedVariant] = useState(() => variants.find((variant) => variant.stock_quantity > 0) ?? variants[0] ?? null);
+  const [selectedVariant, setSelectedVariant] = useState(() => variants.find((variant) => variant.id === initialVariantId) ?? preferredVariant(variants));
   const [quantity, setQuantity] = useState(1);
-  const maxQuantity = Math.min(20, selectedVariant?.stock_quantity ?? 0);
+  const [reviewTab, setReviewTab] = useState<ReviewSectionTab>("reviews");
+  const selectedStock = selectedVariant?.stock_quantity ?? 0;
+  const isPreorder = !!selectedVariant && selectedStock === 0;
+  const maxQuantity = selectedVariant ? (selectedStock > 0 ? Math.min(20, selectedStock) : 20) : 0;
   const displayName = variantName(product.name, selectedVariant?.storage_gb);
+
+  const variantSpec = (label: string, value: unknown) => {
+    if (selectedVariant?.ram_gb && ["ram_gb", "RAM", "Dung lượng RAM"].includes(label)) return `${selectedVariant.ram_gb} GB`;
+    if (selectedVariant?.storage_gb && ["storage_gb", "Bộ nhớ trong", "Dung lượng lưu trữ"].includes(label)) return storageLabel(selectedVariant.storage_gb);
+    return specValue(value);
+  };
 
   useProductDwellTracker(product.id, jwtToken);
 
@@ -137,29 +202,66 @@ export default function ProductDetailClient({
     : Number(product.base_price);
 
   const handleAdd = (openDrawer: boolean) => {
-    if (onAddToCart && selectedVariant && maxQuantity > 0) {
+    if (onAddToCart && selectedVariant && selectedStock > 0) {
       void onAddToCart(product.id, selectedVariant, quantity, openDrawer);
     }
   };
 
+  const handleBuyNow = () => {
+    if (selectedVariant && maxQuantity > 0) {
+      if (onBuyNow) {
+        void onBuyNow(product.id, selectedVariant, quantity);
+      } else if (onAddToCart && selectedStock > 0) {
+        void onAddToCart(product.id, selectedVariant, quantity, true);
+      }
+    }
+  };
+
   return (
-    <div className="mx-auto max-w-7xl px-4 py-6 space-y-8">
+    <div className="product-detail mx-auto max-w-7xl px-4 py-6 space-y-8">
       {/* Main Product Showcase Card */}
-      <div className="rounded-3xl border border-slate-200 bg-white p-6 sm:p-8 shadow-sm">
+      <div className="store-glass rounded-3xl border p-4 sm:p-8">
         <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
           {/* Left Column: Studio Visual & Retail Commitments */}
-          <div className="lg:col-span-5 flex flex-col justify-between space-y-4">
+          <div className="lg:col-span-5 flex flex-col space-y-4">
             <div className="group relative">
               <ProductGallery key={selectedVariant?.id ?? product.id} images={variantGallery(selectedVariant)}
                 name={displayName} productType={product.product_type} brandName={product.brand_name}
                 specs={product.specs_json} />
-              {Boolean(product.avg_rating) && (
-                <div className="pointer-events-none absolute right-4 top-4 rounded-full bg-white/95 px-3 py-1 text-xs font-extrabold text-amber-500 shadow-sm backdrop-blur">
-                  ★ {product.avg_rating} / 5.0
+              {Number(product.avg_rating) > 0 && (
+                <div className="pointer-events-none absolute right-4 top-4 rounded-full bg-white/95 px-3 py-1 text-xs font-extrabold text-amber-800 shadow-sm backdrop-blur">
+                  ★ {Number(product.avg_rating).toFixed(1)} / 5.0
                 </div>
               )}
             </div>
 
+            <section
+              aria-labelledby="warranty-policy-title"
+              className="rounded-2xl border border-emerald-100 bg-emerald-50/50 p-4 space-y-2.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h2 id="warranty-policy-title" className="inline-flex items-center gap-2 text-sm font-extrabold text-slate-900">
+                  <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-emerald-700">
+                    <path d="M12 22s7-3 7-10V5l-7-3-7 3v7c0 7 7 10 7 10Zm-3-10 2 2 4-4" />
+                  </svg>
+                  Chính sách bảo hành &amp; Cam kết
+                </h2>
+                <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-bold text-emerald-800">
+                  Chính hãng
+                </span>
+              </div>
+              <ul className="space-y-2">
+                {WARRANTY_POLICIES[product.product_type].map((policy) => (
+                  <li key={policy.title} className="flex items-start gap-2 text-xs leading-relaxed text-slate-600">
+                    <span aria-hidden="true" className="mt-0.5 font-bold text-emerald-700">✓</span>
+                    <div>
+                      <strong className="font-bold text-slate-900">{policy.title}:</strong>{" "}
+                      <span>{policy.detail}</span>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </section>
           </div>
 
           {/* Right Column: Pricing, Variants, Specs & Actions */}
@@ -177,7 +279,7 @@ export default function ProductDetailClient({
                   </span>
                 )}
                 {selectedVariant && (
-                  <span className="text-xs font-mono text-slate-400">
+                  <span className="text-xs font-mono text-slate-600">
                     Mã SP: {selectedVariant.sku}
                   </span>
                 )}
@@ -186,6 +288,38 @@ export default function ProductDetailClient({
               <h1 className="mt-3 text-2xl sm:text-3xl font-extrabold text-slate-900 tracking-tight">
                 {displayName}
               </h1>
+
+              <div className="mt-2 flex flex-wrap items-center gap-3 text-sm">
+                <a
+                  href="#danh-gia"
+                  onClick={() => setReviewTab("reviews")}
+                  className="inline-flex items-center gap-1.5 font-bold text-slate-700 hover:text-emerald-800"
+                >
+                  <span className="text-amber-500" aria-hidden="true">★</span>
+                  <span>
+                    {(product.review_count ?? 0) > 0
+                      ? `${Number(product.avg_rating ?? 0).toFixed(1)} / 5.0`
+                      : "Chưa có đánh giá"}
+                  </span>
+                  {(product.review_count ?? 0) > 0 && (
+                    <span className="font-normal text-slate-500">
+                      ({product.review_count} đánh giá)
+                    </span>
+                  )}
+                </a>
+                <span className="text-slate-300" aria-hidden="true">•</span>
+                <a
+                  href="#binh-luan"
+                  onClick={(event) => {
+                    event.preventDefault();
+                    setReviewTab("comments");
+                    document.getElementById("danh-gia")?.scrollIntoView({ behavior: "smooth" });
+                  }}
+                  className="font-semibold text-emerald-800 hover:underline"
+                >
+                  Bình luận &amp; Hỏi đáp
+                </a>
+              </div>
 
               {/* Price Box */}
               <div className="mt-4 flex flex-wrap items-baseline gap-3 rounded-2xl bg-gradient-to-r from-rose-50 via-orange-50/40 to-transparent p-4 border border-rose-100">
@@ -208,43 +342,13 @@ export default function ProductDetailClient({
                 )}
               </div>
 
-              {/* Variants Selector */}
-              {variants.length > 0 && (
+              {selectedVariant && (
                 <div className="mt-5">
-                  <div className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-2.5">
-                    Tùy chọn phiên bản & màu sắc:
-                  </div>
-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                    {variants.map((v) => {
-                      const active = selectedVariant?.id === v.id;
-                      return (
-                        <button
-                          key={v.id}
-                          type="button"
-                          aria-pressed={active}
-                          onClick={() => { setSelectedVariant(v); setQuantity(1); }}
-                          className={`flex items-center justify-between rounded-xl border p-3 text-left transition ${
-                            active
-                              ? "border-indigo-600 bg-indigo-50/70 ring-2 ring-indigo-600/20"
-                              : "border-slate-200 bg-white hover:border-slate-300"
-                          }`}
-                        >
-                          <div>
-                            <div className="text-xs font-bold text-slate-900">
-                              {v.color}
-                              {v.storage_gb ? ` • ${v.storage_gb}GB` : ""}
-                            </div>
-                            <div className="text-[11px] text-slate-500">
-                              Sẵn có: {v.stock_quantity} sản phẩm
-                            </div>
-                          </div>
-                          <div className="text-xs font-extrabold text-rose-600">
-                            {formatVND(Number(v.price))}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
+                  <VariantSelector variants={variants} value={selectedVariant} onChange={(variant) => {
+                    setSelectedVariant(variant);
+                    setQuantity(1);
+                    onVariantChange?.(variant);
+                  }} />
                 </div>
               )}
 
@@ -252,9 +356,9 @@ export default function ProductDetailClient({
                 <p className="mb-2 text-sm font-bold text-slate-800">Cấu hình nổi bật</p>
                 <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                   {Object.entries(product.specs_json).slice(0, 6).map(([key, value]) => (
-                    <div key={key} className="rounded-xl border border-slate-100 bg-slate-50 p-3">
+                    <div key={key} className="min-w-0 rounded-xl border border-emerald-900/10 bg-white/45 p-3">
                       <dt className="text-sm text-slate-600">{SPEC_LABELS[key] || key}</dt>
-                      <dd className="mt-1 text-sm font-bold">{specValue(value)}</dd>
+                      <dd className="mt-1 text-sm font-bold">{variantSpec(key, value)}</dd>
                     </div>
                   ))}
                 </dl>
@@ -291,22 +395,28 @@ export default function ProductDetailClient({
 
                 <button
                   type="button"
-                  disabled={!maxQuantity}
-                  onClick={() => handleAdd(true)}
-                  className="store-primary flex-1 min-w-[180px] rounded-xl px-6 py-3 text-sm font-extrabold shadow-sm"
+                  disabled={!selectedVariant || maxQuantity < 1}
+                  onClick={handleBuyNow}
+                  className={`${isPreorder ? "bg-amber-700 hover:bg-amber-800 text-white" : "store-primary"} flex-1 min-w-[180px] rounded-xl px-6 py-3 text-sm font-extrabold shadow-sm disabled:opacity-50`}
                 >
-                  Mua ngay
+                  {isPreorder ? "Đặt trước" : "Mua ngay"}
                 </button>
 
                 <button
                   type="button"
-                  disabled={!maxQuantity}
+                  disabled={!selectedVariant || selectedStock < 1}
                   onClick={() => handleAdd(false)}
-                  className="rounded-xl border border-emerald-700 px-5 py-3 text-sm font-bold text-emerald-800 transition hover:bg-emerald-50 disabled:opacity-50"
+                  className="rounded-xl border border-emerald-700 px-5 py-3 text-sm font-bold text-emerald-800 transition hover:bg-emerald-50 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   + Thêm vào giỏ
                 </button>
               </div>
+
+              {isPreorder && (
+                <p className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs font-medium text-amber-900">
+                  Đặt trước chỉ cần thanh toán trước <strong>10%</strong> ({formatVND(Math.round(displayPrice * quantity * 0.1))}); phần còn lại thanh toán khi nhận hàng.
+                </p>
+              )}
 
               <div className="flex flex-wrap gap-2.5">
                 <button
@@ -336,19 +446,33 @@ export default function ProductDetailClient({
       </div>
 
       <div className="product-information">
-        {product.description && (
-          <section className="rounded-3xl border border-slate-200 bg-white p-6 sm:p-8" aria-labelledby="product-intro">
-            <h2 id="product-intro" className="mb-3 text-xl font-extrabold text-slate-900">Giới thiệu sản phẩm</h2>
-            {readDescription(product.description).map((section, index) => (
-              <div key={index} className="product-description-section">
-                {section.title && <h3>{section.title}</h3>}
-                {section.paragraphs.map((paragraph, position) => <p key={position}>{paragraph}</p>)}
-              </div>
-            ))}
-          </section>
-        )}
+        <div className="min-w-0 space-y-6">
+          {product.description && (
+            <section className="store-glass rounded-3xl border p-5 sm:p-8" aria-labelledby="product-intro">
+              <h2 id="product-intro" className="mb-3 text-xl font-extrabold text-slate-900">Giới thiệu sản phẩm</h2>
+              {readDescription(product.description).map((section, index) => (
+                <div key={index} className="product-description-section">
+                  {section.title && <h3>{section.title}</h3>}
+                  {section.paragraphs.map((paragraph, position) => <p key={position}>{paragraph}</p>)}
+                </div>
+              ))}
+            </section>
+          )}
 
-        <section id="thong-so" className="rounded-3xl border border-slate-200 bg-white p-6 sm:p-8" aria-labelledby="spec-title">
+          <ProductReviewsSection
+            productId={product.id}
+            productName={displayName}
+            variants={variants}
+            selectedVariantId={selectedVariant?.id ?? null}
+            jwtToken={jwtToken}
+            activeTab={reviewTab}
+            onTabChange={setReviewTab}
+            onRequireAuth={onRequireAuth ?? (() => {})}
+            onRatingUpdated={onRatingUpdated}
+          />
+        </div>
+
+        <section id="thong-so" className="store-glass rounded-3xl border p-5 sm:p-8" aria-labelledby="spec-title">
           <h2 id="spec-title" className="mb-4 text-xl font-extrabold text-slate-900">Thông số kỹ thuật</h2>
           <div className="product-spec-groups">
             {selectedVariant && <div>
@@ -357,7 +481,7 @@ export default function ProductDetailClient({
                 <div><dt>Mã SKU</dt><dd>{selectedVariant.sku}</dd></div>
                 <div><dt>Màu sắc</dt><dd>{selectedVariant.color}</dd></div>
                 {selectedVariant.ram_gb && <div><dt>RAM</dt><dd>{selectedVariant.ram_gb} GB</dd></div>}
-                {selectedVariant.storage_gb && <div><dt>Bộ nhớ trong</dt><dd>{selectedVariant.storage_gb} GB</dd></div>}
+                {selectedVariant.storage_gb && <div><dt>Bộ nhớ trong</dt><dd>{storageLabel(selectedVariant.storage_gb)}</dd></div>}
               </dl>
             </div>}
             {(product.spec_groups?.length ? product.spec_groups : [{
@@ -367,7 +491,7 @@ export default function ProductDetailClient({
               <div key={group.title}>
                 <h3>{group.title}</h3>
                 <dl className="product-spec-rows">
-                  {group.rows.map((row) => <div key={row.label}><dt>{row.label}</dt><dd>{row.value}</dd></div>)}
+                  {group.rows.map((row) => <div key={row.label}><dt>{row.label}</dt><dd>{variantSpec(row.label, row.value)}</dd></div>)}
                 </dl>
               </div>
             ))}
@@ -378,7 +502,7 @@ export default function ProductDetailClient({
 
       {/* Natural Retail Bundle Section (No technical AI labels) */}
       {compatibleItems.length > 0 && (
-        <div className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
+        <div className="store-glass rounded-3xl border p-5 sm:p-6">
           <div className="mb-4">
             <h2 className="text-lg font-extrabold text-slate-900">
               {product.product_type === "PHONE"
@@ -394,7 +518,7 @@ export default function ProductDetailClient({
             {compatibleItems.map((item) => (
               <div
                 key={item.id}
-                className="group flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-4 transition hover:border-indigo-300 hover:shadow-md"
+                className="group flex flex-col justify-between rounded-2xl border border-emerald-900/15 bg-white/55 p-4 transition hover:border-emerald-800/45 hover:shadow-md"
               >
                 <button type="button" onClick={() => onSelectProduct?.(item.id)} className="text-left">
                   <ProductVisual

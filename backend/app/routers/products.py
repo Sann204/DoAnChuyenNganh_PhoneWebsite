@@ -7,10 +7,13 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.dependencies import require_admin
 from app.schemas import ProductCreate, ProductUpdate
-from app.services.hybrid_engine import rec_engine
+from app.services.hybrid_engine import fold_vietnamese, rec_engine
 from app.services.inventory import record_stock_movement
 
 router = APIRouter(tags=["Products Catalog"])
+
+VI_ACCENT_FROM = "àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ"
+VI_ACCENT_TO = "aaaaaaaaaaaaaaaaaeeeeeeeeeeeiiiiiooooooooooooooooouuuuuuuuuuuyyyyyd"
 
 
 @router.get("/api/v1/catalog/metadata")
@@ -68,15 +71,37 @@ def list_products(
     if category_id:
         conditions.append("(p.category_id = :cid OR c.parent_id = :cid)")
         params["cid"] = category_id
+    price_checks = []
     if min_price is not None:
-        conditions.append("p.base_price >= :min_p")
+        price_checks.append("pv.price >= :min_p")
         params["min_p"] = min_price
     if max_price is not None:
-        conditions.append("p.base_price <= :max_p")
+        price_checks.append("pv.price <= :max_p")
         params["max_p"] = max_price
+    variant_where = "pv.product_id = p.id"
+    if price_checks:
+        price_range = " AND ".join(price_checks)
+        variant_where += f" AND {price_range}"
+        conditions.append(f"""(
+            EXISTS (SELECT 1 FROM product_variants pv WHERE {variant_where})
+            OR (NOT EXISTS (SELECT 1 FROM product_variants pv WHERE pv.product_id = p.id)
+                AND {price_range.replace("pv.price", "p.base_price")})
+        )""")
     if keyword:
-        conditions.append("(p.name ILIKE :kw OR p.tfidf_soup ILIKE :kw OR b.name ILIKE :kw)")
-        params["kw"] = f"%{keyword.strip()}%"
+        kw_clean = keyword.strip()
+        kw_folded = fold_vietnamese(kw_clean)
+        conditions.append(f"""(p.name ILIKE :kw OR p.tfidf_soup ILIKE :kw OR b.name ILIKE :kw
+            OR c.name ILIKE :kw OR COALESCE(p.model_series, '') ILIKE :kw
+            OR translate(lower(concat_ws(' ', p.name, b.name, c.name, p.model_series)), '{VI_ACCENT_FROM}', '{VI_ACCENT_TO}') LIKE :kw_fold
+            OR EXISTS (
+                SELECT 1 FROM product_variants pv WHERE pv.product_id = p.id AND
+                (pv.sku ILIKE :kw OR concat_ws(' ', p.name,
+                    CASE WHEN pv.storage_gb >= 1024 AND pv.storage_gb % 1024 = 0 THEN pv.storage_gb / 1024 || 'TB'
+                         WHEN pv.storage_gb IS NOT NULL THEN pv.storage_gb || 'GB' END,
+                    pv.color) ILIKE :kw)
+            ))""")
+        params["kw"] = f"%{kw_clean}%"
+        params["kw_fold"] = f"%{kw_folded}%"
     if compatible_with_phone_id:
         conditions.append("""
             EXISTS (
@@ -88,21 +113,23 @@ def list_products(
 
     order_sql = "p.featured_position ASC NULLS LAST, p.id ASC"
     if sort_by == "price_asc":
-        order_sql = "p.base_price ASC, p.id ASC"
+        order_sql = "list_price ASC, p.id ASC"
     elif sort_by == "price_desc":
-        order_sql = "p.base_price DESC, p.id ASC"
+        order_sql = "list_price DESC, p.id ASC"
     elif sort_by == "rating":
-        order_sql = "p.avg_rating DESC, p.id ASC"
+        order_sql = "p.avg_rating DESC, p.review_count DESC, p.id ASC"
     elif sort_by == "newest":
         order_sql = "p.created_at DESC, p.id DESC"
 
     where_sql = " AND ".join(conditions)
     query = text(f"""
-        SELECT p.id, p.name, p.slug, p.product_type, p.base_price, p.specs_json, p.avg_rating,
+        SELECT p.id, p.name, p.slug, p.product_type, p.base_price, p.specs_json, p.avg_rating, p.review_count,
                p.brand_id, p.category_id, p.is_active, p.catalog_source_url,
                b.name AS brand_name, c.name AS category_name, c.slug AS category_slug,
+               COALESCE((SELECT pv.price FROM product_variants pv WHERE {variant_where}
+                         ORDER BY (pv.stock_quantity > 0) DESC, pv.price, pv.id LIMIT 1), p.base_price) AS list_price,
                COALESCE((
-                   SELECT SUM(pv.stock_quantity) FROM product_variants pv WHERE pv.product_id = p.id
+                   SELECT SUM(pv.stock_quantity) FROM product_variants pv WHERE {variant_where}
                ), 0) AS total_stock,
                COALESCE((
                    SELECT json_agg(json_build_object(
@@ -114,8 +141,8 @@ def list_products(
                        'price', pv.price,
                        'stock_quantity', pv.stock_quantity,
                        'image_url', pv.image_url
-                   ) ORDER BY pv.price ASC)
-                   FROM product_variants pv WHERE pv.product_id = p.id
+                   ) ORDER BY pv.price ASC, pv.id ASC)
+                   FROM product_variants pv WHERE {variant_where}
                ), '[]'::json) AS variants
         FROM products p
         JOIN brands b ON p.brand_id = b.id
@@ -140,8 +167,8 @@ def admin_list_all_products(
     db: Session = Depends(get_db)
 ):
     query = text("""
-        SELECT p.id, p.name, p.slug, p.product_type, p.base_price, p.specs_json, p.avg_rating,
-               p.brand_id, p.category_id, p.is_active, p.description, p.tfidf_soup, p.created_at,
+        SELECT p.id, p.name, p.slug, p.product_type, p.base_price, p.specs_json, p.avg_rating, p.review_count,
+               p.brand_id, p.category_id, p.is_active, p.description, p.tfidf_soup, p.created_at, p.model_series,
                b.name AS brand_name, c.name AS category_name,
                COALESCE((
                    SELECT SUM(pv.stock_quantity) FROM product_variants pv WHERE pv.product_id = p.id
@@ -186,7 +213,7 @@ def get_product_detail(product_id: int, db: Session = Depends(get_db)):
         SELECT id, sku, color, ram_gb, storage_gb, price, stock_quantity, image_url, gallery_images
         FROM product_variants
         WHERE product_id = :pid
-        ORDER BY price ASC
+        ORDER BY price ASC, id ASC
     """), {"pid": product_id}).mappings().all()
 
     compatible_items = []
@@ -256,9 +283,9 @@ def create_product(
     try:
         res = db.execute(text("""
             INSERT INTO products 
-                (category_id, brand_id, name, slug, product_type, base_price, specs_json, description, tfidf_soup, avg_rating, is_active)
+                (category_id, brand_id, name, slug, product_type, base_price, specs_json, description, tfidf_soup, model_series, avg_rating, review_count, is_active)
             VALUES 
-                (:cid, :bid, :name, :slug, :ptype, :price, CAST(:specs AS jsonb), :description, :soup, 4.8, TRUE)
+                (:cid, :bid, :name, :slug, :ptype, :price, CAST(:specs AS jsonb), :description, :soup, :series, 0.0, 0, TRUE)
             RETURNING id
         """), {
             "cid": payload.category_id,
@@ -269,6 +296,7 @@ def create_product(
             "price": payload.base_price,
             "specs": json.dumps(payload.specs_json, ensure_ascii=False),
             "soup": tfidf_soup,
+            "series": (payload.model_series or None) if payload.product_type == "PHONE" else None,
             "description": payload.description,
         })
         new_product_id = res.scalar_one()
@@ -337,6 +365,7 @@ def update_product(
             specs_json = CAST(:specs AS jsonb),
             tfidf_soup = :soup,
             description = :description,
+            model_series = :series,
             is_active = :active
         WHERE id = :pid
     """), {
@@ -344,6 +373,7 @@ def update_product(
         "price": new_price,
         "specs": json.dumps(new_specs, ensure_ascii=False),
         "soup": new_soup,
+        "series": (payload.model_series or None) if "model_series" in payload.model_fields_set and existing["product_type"] == "PHONE" else existing["model_series"],
         "description": payload.description if "description" in payload.model_fields_set else existing["description"],
         "active": new_active,
         "pid": product_id
